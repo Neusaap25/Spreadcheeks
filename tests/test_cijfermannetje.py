@@ -105,45 +105,45 @@ class Inkoop(unittest.TestCase):
         self.assertIsNone(conv)
 
     def test_onderdelenprijs_uit_historie(self):
-        antw, conv, _ = gesprek("gekocht iphone 13 pro max alleen batterij 225")
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225")
         self.assertIn("€ 13,97", antw[0])           # laatste keer
         self.assertIn("2x eerder", antw[0])
         self.assertIn("€ 16,89", antw[0])           # hoogste
-        antw, conv, actie = gesprek("gekocht iphone 13 pro max alleen batterij 225", "ja", "ja")
+        antw, conv, actie = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225", "ja", "ja")
         self.assertEqual(actie["onderdelen"], 13.97)
 
     def test_andere_onderdelenprijs_of_geen(self):
-        _, _, actie = gesprek("gekocht iphone 13 pro max alleen batterij 225", "12,50", "ja")
+        _, _, actie = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225", "12,50", "ja")
         self.assertEqual(actie["onderdelen"], 12.5)
-        _, _, actie = gesprek("gekocht iphone 13 pro max alleen batterij 225", "geen", "ja")
+        _, _, actie = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225", "geen", "ja")
         self.assertEqual(actie["onderdelen"], 0.0)
 
     def test_onderdelen_in_hetzelfde_bericht(self):
-        antw, _, _ = gesprek("gekocht iphone 13 pro max alleen batterij 225 onderdelen 15")
+        antw, _, _ = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225 onderdelen 15")
         self.assertIn("Inkoop noteren?", antw[0])
         self.assertIn("€ 225,00", antw[0])
         self.assertIn("Onderdelen: € 15,00", antw[0])
 
     def test_indicatie_van_andere_modellen(self):
-        antw, _, _ = gesprek("gekocht iphone 14 pro alleen scherm 300")   # scherm alleen bij iPhone 14 bekend
+        antw, _, _ = gesprek("gekocht iphone 14 pro zwart 128gb alleen scherm 300")   # scherm alleen bij iPhone 14 bekend
         self.assertIn("gemiddeld", antw[0])
         self.assertIn("€ 40,00", antw[0])
 
     def test_vraagt_door(self):
-        antw, conv, _ = gesprek("gekocht iphone 13 pro max")
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max zwart 128gb")
         self.assertIn("gebreken", antw[0])
-        antw, conv, _ = gesprek("gekocht iphone 13 pro max", "scherm en batterij")
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max zwart 128gb", "scherm en batterij")
         self.assertIn("inkoopprijs", antw[1])
-        antw, conv, _ = gesprek("gekocht iphone 13 pro max", "scherm en batterij", "310")
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max zwart 128gb", "scherm en batterij", "310")
         self.assertIn("onderdelen", antw[2])
-        antw, conv, _ = gesprek("gekocht iphone 13 pro max", "scherm en batterij", "310", "40")
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max zwart 128gb", "scherm en batterij", "310", "40")
         self.assertEqual(antw[3].splitlines()[0], "Inkoop noteren?")
         self.assertIn("Meerdere reparaties (Batterij, scherm)", antw[3])
 
     def test_geen_model(self):
         antw, conv, _ = gesprek("gekocht alleen batterij 225")
         self.assertIn("Welk model", antw[0])
-        antw, conv, _ = gesprek("gekocht alleen batterij 225", "13 pro max")
+        antw, conv, _ = gesprek("gekocht alleen batterij 225", "13 pro max zwart 128gb")
         self.assertIn("Onderdelen", antw[1])
 
     def test_onbekend_model_blijft_vragen(self):
@@ -152,17 +152,74 @@ class Inkoop(unittest.TestCase):
         self.assertEqual(conv["wacht"], "serie")
 
     def test_nee_stopt(self):
-        antw, conv, actie = gesprek("gekocht iphone 14 geen gebreken 250", "nee")
+        antw, conv, actie = gesprek("gekocht iphone 14 zwart 128gb geen gebreken 250", "nee")
         self.assertIsNone(conv)
         self.assertIsNone(actie)
 
     def test_datum_gisteren(self):
-        _, _, actie = gesprek("gisteren gekocht iphone 14 geen gebreken 250", "ja")
+        _, _, actie = gesprek("gisteren gekocht iphone 14 zwart 128gb geen gebreken 250", "ja")
         self.assertEqual(actie["datum"], "2026-12-20")
 
     def test_onduidelijke_bedragen_vragen_door(self):
-        antw, conv, _ = gesprek("gekocht iphone 14 geen gebreken 250 of 260")
+        antw, conv, _ = gesprek("gekocht iphone 14 zwart 128gb geen gebreken 250 of 260")
         self.assertIn("welke is de inkoopprijs", antw[0])
+
+
+class KleurEnGeheugen(unittest.TestCase):
+    """Bij een inkoop wordt standaard gevraagd naar model, kleur, geheugen en gebreken."""
+
+    def test_volgorde_van_de_vragen(self):
+        antw, conv, actie = gesprek("gekocht", "iphone 13 pro", "blauw", "256", "geen gebreken", "450", "ja")
+        self.assertIn("Welk model", antw[0])
+        self.assertIn("Welke kleur", antw[1])
+        self.assertIn("Hoeveel geheugen", antw[2])
+        self.assertIn("Welke gebreken", antw[3])
+        self.assertIn("inkoopprijs", antw[4])
+        self.assertIn("Model: iPhone 13 Pro 256 GB blauw", antw[5])
+        self.assertEqual(actie["model"], "iPhone 13 Pro 256 GB blauw")
+        self.assertEqual(actie["serie"], "iPhone 13 Pro")
+
+    def test_wat_al_genoemd_is_wordt_niet_nog_eens_gevraagd(self):
+        antw, conv, _ = gesprek("gekocht iphone 14 zwart geen gebreken 250")
+        self.assertIn("Hoeveel geheugen", antw[0])
+        antw, conv, _ = gesprek("gekocht iphone 14 128gb geen gebreken 250")
+        self.assertIn("Welke kleur", antw[0])
+        antw, conv, _ = gesprek("gekocht iphone 14 128gb geen gebreken 250", "rood")
+        self.assertIn("Model: iPhone 14 128 GB rood", antw[1])
+
+    def test_kleur_en_geheugen_in_een_antwoord(self):
+        antw, conv, _ = gesprek("gekocht iphone 14 geen " + "gebreken 250", "wit 512gb")
+        self.assertIn("Model: iPhone 14 512 GB wit", antw[1])
+
+    def test_onbekend_slaat_over(self):
+        antw, conv, actie = gesprek("gekocht iphone 14 geen " + "gebreken 250", "onbekend", "weet ik niet", "ja")
+        self.assertIn("Hoeveel geheugen", antw[1])
+        self.assertIn("Model: iPhone 14\n", antw[2])
+        self.assertEqual(actie["model"], "iPhone 14")
+
+    def test_kleur_buiten_de_lijst_en_onzin(self):
+        antw, conv, _ = gesprek("gekocht iphone 14 128gb geen gebreken 250", "sierra blue")
+        self.assertIn("Model: iPhone 14 128 GB sierra blue", antw[1])
+        antw, conv, _ = gesprek("gekocht iphone 14 128gb geen gebreken 250", "12345")
+        self.assertIn("snap ik niet als kleur", antw[1])
+        self.assertEqual(conv["wacht"], "kleur")
+        antw, conv, _ = gesprek("gekocht iphone 14 zwart geen gebreken 250", "veel")
+        self.assertIn("snap ik niet als geheugen", antw[1])
+        self.assertEqual(conv["wacht"], "opslag")
+
+    def test_los_getal_naast_de_prijs_is_het_geheugen(self):
+        antw, conv, _ = gesprek("gekocht iphone 14 zwart 256 geen gebreken 250")
+        self.assertIn("Model: iPhone 14 256 GB zwart", antw[0])
+        self.assertIn("Inkoopprijs: € 250,00", antw[0])
+        antw, conv, _ = gesprek("gekocht iphone 14 zwart geen gebreken voor 256")     # hier is 256 de prijs
+        self.assertIn("Hoeveel geheugen", antw[0])
+        self.assertEqual(conv["data"]["prijs"], 256.0)
+
+    def test_niet_bij_restpartij_of_andere_spullen(self):
+        antw, conv, _ = gesprek("gekocht playstation 5 geen gebreken 200")
+        self.assertIn("Inkoop noteren?", antw[0])
+        antw, conv, _ = gesprek("gekocht iphone 11 restpartij gratis")
+        self.assertIn("Inkoop noteren?", antw[0])
 
 
 class Verkoop(unittest.TestCase):
@@ -243,7 +300,7 @@ class Overig(unittest.TestCase):
     def test_los_bedrag_vraagt_soort(self):
         antw, conv, _ = gesprek("225")
         self.assertIn("inkoop", antw[0])
-        antw, conv, _ = gesprek("iphone 14 225", "inkoop")
+        antw, conv, _ = gesprek("iphone 14 zwart 128gb 225", "inkoop")
         self.assertIn("gebreken", antw[1])
 
     def test_onzin(self):
@@ -265,7 +322,7 @@ class Overig(unittest.TestCase):
             self.assertIn("niets genoteerd", antw[1], zin)
 
     def test_opgehaald_blijft_een_inkoop(self):
-        antw, conv, actie = gesprek("opgehaald iphone 14 geen gebreken 250")
+        antw, conv, actie = gesprek("opgehaald iphone 14 zwart 128gb geen gebreken 250")
         self.assertIn("Inkoop noteren?", antw[0])
 
     def test_commandos(self):
@@ -318,7 +375,7 @@ class Vangnet(unittest.TestCase):
 
     def test_werkwoord_herkend_dan_geen_llm_nodig(self):
         aangeroepen = []
-        gesprek("gekocht iphone 14 geen gebreken 250", cx=ctx(llm=lambda t: aangeroepen.append(t)))
+        gesprek("gekocht iphone 14 zwart 128gb geen gebreken 250", cx=ctx(llm=lambda t: aangeroepen.append(t)))
         self.assertEqual(aangeroepen, [])
 
     def test_dagmaximum(self):
@@ -750,13 +807,13 @@ class Schrijfvolgorde(unittest.TestCase):
         return c.verwerk_updates(updates, self.sheet, self.status, SERIES, {"1": "Anna"})
 
     def aantal_inkopen(self):
-        return sum(1 for r in self.sheet.bladen[c.BLAD_TEL].r[1:] if len(r) > 2 and r[2] == "iPhone 13")
+        return sum(1 for r in self.sheet.bladen[c.BLAD_TEL].r[1:] if len(r) > 2 and str(r[2]).startswith("iPhone 13 "))
 
     def bewaard(self):
         return self.sheet.status_laden()
 
     def test_gewone_gang(self):
-        self.stuur_in("gekocht iphone 13 geen gebreken 300", "ja")
+        self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300", "ja")
         self.assertEqual(self.aantal_inkopen(), 1)
         self.assertIn("✅ Inkoop genoteerd in rij 8", self.verstuurd[-1])
         b = self.bewaard()
@@ -766,7 +823,7 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertEqual(b["gesprekken"], {})
 
     def test_mislukt_antwoord_na_schrijven_geeft_geen_foutmelding(self):
-        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300")
 
         def kapot(chat, tekst):
             self.verstuurd.append(tekst)
@@ -779,7 +836,7 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertEqual(self.bewaard()["laatste"]["1"]["rij"], 8)        # /ongedaan kent de invoer nog
 
     def test_omvallen_na_schrijven_geeft_geen_dubbele_rij(self):
-        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300")
         echt, teller = self.sheet.status_bewaren, {"n": 0}
 
         def bewaren(status):
@@ -805,7 +862,7 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertEqual(self.aantal_inkopen(), 1)
 
     def test_lukt_vastleggen_vooraf_niet_dan_wordt_er_niets_geschreven(self):
-        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300")
         echt = self.sheet.status_bewaren
 
         def bewaren(status):
@@ -822,7 +879,7 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertEqual(self.aantal_inkopen(), 1)
 
     def test_fout_tijdens_schrijven_zegt_eerlijk_dat_het_onzeker_is(self):
-        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300")
         blad = self.sheet.bladen[c.BLAD_TEL]
 
         def kapot(data, value_input_option=None):
@@ -834,9 +891,9 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertEqual(self.bewaard()["bezig"], {})
 
     def test_weghalen_via_gesprek(self):
-        self.stuur_in("gekocht iphone 13 geen gebreken 300", "ja", "verwijder de iphone 11 van vorige week")
+        self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300", "ja", "verwijder de iphone 11 van vorige week")
         self.assertEqual(self.aantal_inkopen(), 1)                          # nog niets weg
-        self.assertIn("de inkoop van iPhone 13 voor € 300,00 (rij 8)", self.verstuurd[-1])
+        self.assertIn("de inkoop van iPhone 13 128 GB zwart voor € 300,00 (rij 8)", self.verstuurd[-1])
         self.stuur_in("ja")
         self.assertEqual(self.aantal_inkopen(), 0)
         self.assertIn("Inkoop weggehaald", self.verstuurd[-1])

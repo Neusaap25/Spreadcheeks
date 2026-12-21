@@ -276,6 +276,34 @@ def herken_gebreken(low):
     return gebr, geen, rest
 
 
+OPSLAG_GB = (16, 32, 64, 128, 256, 512, 1024)
+WEET_NIET = r"(?:weet (?:ik )?(?:het )?niet|onbekend|geen idee|geen|niks|niets|sla over|overslaan|-|\?)"
+
+
+def vind_opslag(low, kaal=False):
+    """Geeft (opslag als '128 GB' | None, tekst zonder dat stuk).
+    kaal=True: ook een los 64/128/256/... telt, mits er nog een ander bedrag in de tekst staat (de prijs)."""
+    m = re.search(r"(?<![\w])(\d{1,4})\s*(gb|tb)\b", low)
+    if m:
+        return f"{m.group(1)} {m.group(2).upper()}", knip(low, m.span())
+    if kaal:
+        los = [x for x in BEDRAG.finditer(low) if x.group(0).strip().isdigit() and int(x.group(0)) in OPSLAG_GB
+               and not re.search(r"(?:voor|van|onderdel\w*|kosten|prijs)\W*$", low[:x.start()])]
+        if len(los) == 1 and len(bedragen(low)) > 1:
+            return f"{int(los[0].group(0))} GB", knip(low, los[0].span())
+    return None, low
+
+
+def vind_kleur(low):
+    m = re.search(r"\b(" + "|".join(KLEUREN) + r")\b", low)
+    return (m.group(1), knip(low, m.span())) if m else (None, low)
+
+
+def model_tekst(d):
+    """Wat er in de kolom Telefoonmodel komt: serie, geheugen en kleur."""
+    return " ".join(x for x in (d["serie"], d.get("opslag"), d.get("kleur")) if x)
+
+
 def parse_bericht(tekst, ctx):
     """Haalt alles uit een bericht wat we herkennen. Geeft een dict met alleen gevonden velden."""
     low = " ".join(tekst.lower().split())
@@ -287,17 +315,14 @@ def parse_bericht(tekst, ctx):
     if serie:
         gevonden["serie"] = serie
         low = knip(low, span)
-    m = re.search(r"(?<![\w])(\d{2,4})\s*(gb|tb)\b", low)
-    extra = []
-    if m:
-        extra.append(f"{m.group(1)} {m.group(2).upper()}")
-        low = knip(low, m.span())
-    m = re.search(r"\b(" + "|".join(KLEUREN) + r")\b", low)
-    if m:
-        extra.append(m.group(1))
-        low = knip(low, m.span())
-    if extra:
-        gevonden["extra"] = " ".join(extra)
+    opslag, low = vind_opslag(low, kaal=bool(serie))
+    kleur, low = vind_kleur(low)
+    if opslag:
+        gevonden["opslag"] = opslag
+    if kleur:
+        gevonden["kleur"] = kleur
+    if opslag or kleur:
+        gevonden["extra"] = " ".join(x for x in (opslag, kleur) if x)
     gebr, geen, rest = herken_gebreken(low)
     soort, gebrek = bepaal_soort(gebr, geen, rest)
     if soort:
@@ -375,6 +400,12 @@ def llm_naar_gevonden(data, ctx):
     extra = data.get("extra")
     if isinstance(extra, str) and 0 < len(extra.strip()) <= 30:
         uit["extra"] = re.sub(r"[^\w\s\-]", "", extra).strip()
+        opslag, rest = vind_opslag(uit["extra"].lower())
+        kleur, _ = vind_kleur(rest)
+        if opslag:
+            uit["opslag"] = opslag
+        if kleur:
+            uit["kleur"] = kleur
     return uit
 
 
@@ -702,8 +733,7 @@ def samenvatting(conv, ctx):
     d, s = conv["data"], conv["soort"]
     datum = datum_nl(dt.date.fromisoformat(d["datum"])) if d.get("datum") else datum_nl(ctx["vandaag"])
     if s == "inkoop":
-        model = d["serie"] + (f" {d['extra']}" if d.get("extra") else "")
-        regels = ["Inkoop noteren?", f"• Datum: {datum}", f"• Model: {model}",
+        regels = ["Inkoop noteren?", f"• Datum: {datum}", f"• Model: {model_tekst(d)}",
                   f"• Soort: {d['soort']}" + (f" ({d['gebrek']})" if d.get("gebrek") and d["gebrek"] != d["soort"] else ""),
                   f"• Inkoopprijs: {eur(d['prijs'])}"]
         if d.get("onderdelen"):
@@ -728,8 +758,7 @@ def maak_actie(conv, ctx):
     d, s = conv["data"], conv["soort"]
     datum = d.get("datum") or ctx["vandaag"].isoformat()
     if s == "inkoop":
-        model = d["serie"] + (f" {d['extra']}" if d.get("extra") else "")
-        return {"type": "inkoop", "datum": datum, "model": model, "serie": d["serie"], "soort": d["soort"],
+        return {"type": "inkoop", "datum": datum, "model": model_tekst(d), "serie": d["serie"], "soort": d["soort"],
                 "gebrek": d.get("gebrek") or "", "prijs": d["prijs"], "onderdelen": d.get("onderdelen") or 0.0,
                 "wie": ctx["wie"]}
     if s == "verkoop":
@@ -760,6 +789,14 @@ def volgende(conv, ctx):
         return ("Welk model is het? Bijvoorbeeld iPhone 13 Pro Max." if s == "inkoop"
                 else "Welk toestel is verkocht? Bijvoorbeeld iPhone 14."), conv, None
     if s == "inkoop":
+        # Kleur en geheugen horen bij een telefoon; bij een restpartij of losse onderdelen vragen we er niet naar.
+        if d["serie"].lower().startswith("iphone") and d.get("soort") != "Restpartij (gratis)":
+            if "kleur" not in d:
+                conv["wacht"] = "kleur"
+                return "Welke kleur is hij? Bijvoorbeeld zwart of blauw. Weet je het niet, antwoord dan 'onbekend'.", conv, None
+            if "opslag" not in d:
+                conv["wacht"] = "opslag"
+                return "Hoeveel geheugen heeft hij? Bijvoorbeeld 128 of 256. Weet je het niet, antwoord dan 'onbekend'.", conv, None
         if not d.get("soort"):
             conv["wacht"] = "soort"
             return "Welke gebreken heeft hij? Bijvoorbeeld 'batterij', 'scherm en achterkant' of 'geen gebreken'.", conv, None
@@ -849,7 +886,33 @@ def antwoord_op(conv, tekst, ctx):
         d["serie"] = serie
         d.pop("rij", None)
         ctx["serie_gevraagd"] = serie
-        merge(conv, {k: v for k, v in parse_bericht(tekst, ctx).items() if k in ("extra", "soort", "gebrek")})
+        merge(conv, {k: v for k, v in parse_bericht(tekst, ctx).items()
+                     if k in ("extra", "opslag", "kleur", "soort", "gebrek")})
+    elif wacht == "kleur":
+        opslag, rest = vind_opslag(low)                 # 'zwart 128gb' beantwoordt beide vragen
+        if opslag:
+            d["opslag"] = opslag
+        kleur, _ = vind_kleur(rest)
+        rest = rest.strip()
+        if kleur:                                       # 'sierra blue' blijft heel, 'hij is zwart' wordt 'zwart'
+            d["kleur"] = rest if re.fullmatch(r"[a-zà-ÿ\-]+ [a-zà-ÿ\-]+", rest) and len(rest) <= 25 else kleur
+        elif re.fullmatch(WEET_NIET, rest):
+            d["kleur"] = ""
+        elif (re.fullmatch(r"[a-zà-ÿ][a-zà-ÿ \-]{1,24}", rest) and not herken_intent(rest)
+              and rest not in JA and rest not in NEE):
+            d["kleur"] = rest                           # kleur die niet in de lijst staat, bv. 'sierra blue'
+        else:
+            return "Dat snap ik niet als kleur. Typ bijvoorbeeld zwart, of 'onbekend'.", conv, None
+    elif wacht == "opslag":
+        opslag, _ = vind_opslag(low)
+        if not opslag and re.fullmatch(r"\d{2,4}", low) and int(low) in OPSLAG_GB:
+            opslag = f"{int(low)} GB"
+        if opslag:
+            d["opslag"] = opslag
+        elif re.fullmatch(WEET_NIET, low):
+            d["opslag"] = ""
+        else:
+            return "Dat snap ik niet als geheugen. Typ bijvoorbeeld 128 of 256, of 'onbekend'.", conv, None
     elif wacht == "soort":
         gebr, geen, rest = herken_gebreken(low)
         soort, gebrek = bepaal_soort(gebr, geen, rest)
