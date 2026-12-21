@@ -1,0 +1,37 @@
+name: Cijfermannetje
+
+# Het starten gebeurt van buitenaf (cron-job.org roept 'Run workflow' aan), net als bij de melder.
+# De bot onthoudt zijn voortgang in het blad Botstatus van de Google Sheet, niet in GitHub.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Nooit twee runs tegelijk: anders kunnen ze hetzelfde bericht allebei verwerken.
+concurrency:
+  group: cijfermannetje
+  cancel-in-progress: false
+
+jobs:
+  verwerk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Pakketten installeren
+        run: python -m pip install -r requirements.txt
+
+      - name: Berichten verwerken
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          TOEGESTANE_CHATS: ${{ secrets.TOEGESTANE_CHATS }}
+          GOOGLE_SLEUTEL_JSON: ${{ secrets.GOOGLE_SLEUTEL_JSON }}
+        run: python cijfermannetje.py

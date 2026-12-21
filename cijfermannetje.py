@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""Cijfermannetje: Telegram-bot die inkoop, verkoop en kosten in een Google Sheet zet.
+
+Gebruik:
+  python cijfermannetje.py                 verwerk nieuwe Telegram-berichten (zo draait het op GitHub)
+  python cijfermannetje.py --proef "tekst" "tekst"   probeer berichten uit zonder iets te schrijven
+  python cijfermannetje.py --instellen     maak de bladen Kosten en Botstatus aan (eenmalig)
+  python cijfermannetje.py --chatnummers   toon wie de bot een bericht heeft gestuurd
+
+Instellingen (in .env of als omgevingsvariabele / GitHub-secret):
+  TELEGRAM_BOT_TOKEN, SHEET_ID, TOEGESTANE_CHATS (bijv. 123:Anna,456:Piet),
+  GOOGLE_SLEUTEL_JSON (de inhoud van de sleutel) of SLEUTEL_PAD (pad naar het bestand).
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from statistics import median
+
+MAP = Path(__file__).resolve().parent
+BLAD_TEL, BLAD_KOSTEN, BLAD_LIJSTEN, BLAD_STATUS = "Telefoons", "Kosten", "Lijsten", "Botstatus"
+CATEGORIEEN = ["Benzine", "Verzending", "Gereedschap", "Verpakking", "Overig"]
+KOLOMMEN = 17                       # A t/m Q op het blad Telefoons (Q = Wie)
+GESPREK_GELDIG_UUR = 24
+GEEN_ONDERDELEN = ("Geen gebreken", "Restpartij (gratis)")
+
+
+class BotFout(Exception):
+    pass
+
+
+# ------------------------------------------------------------ instellingen
+def lees_env():
+    pad = MAP / ".env"
+    if pad.exists():
+        for regel in pad.read_text(encoding="utf-8").splitlines():
+            regel = regel.strip()
+            if regel and not regel.startswith("#") and "=" in regel:
+                k, v = regel.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def geheim(naam):
+    waarde = os.environ.get(naam, "").strip()
+    if not waarde:
+        raise BotFout(f"{naam} ontbreekt (zet hem in .env of als GitHub-secret)")
+    return waarde
+
+
+def toegestane_chats():
+    uit = {}
+    for deel in os.environ.get("TOEGESTANE_CHATS", "").split(","):
+        if ":" in deel:
+            nr, naam = deel.split(":", 1)
+            uit[nr.strip()] = naam.strip() or nr.strip()
+    return uit
+
+
+# ---------------------------------------------------------------- opmaak
+def eur(x):
+    s = f"{x:,.2f}"
+    return "€ " + s.replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def datum_nl(d):
+    return d.strftime("%d-%m-%Y")
+
+
+def serienummer(d):
+    return (d - dt.date(1899, 12, 30)).days
+
+
+def van_serienummer(n):
+    return dt.date(1899, 12, 30) + dt.timedelta(days=int(n))
+
+
+def getal(x):
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    if isinstance(x, str):
+        s = x.replace("€", "").replace("\xa0", " ").strip()
+        if re.fullmatch(r"\d{1,3}(\.\d{3})+(,\d+)?|\d+(,\d+)?", s):
+            return float(s.replace(".", "").replace(",", "."))
+    return None
+
+
+# --------------------------------------------------------------- herkennen
+MAANDEN = {"januari": 1, "februari": 2, "maart": 3, "april": 4, "mei": 5, "juni": 6, "juli": 7,
+           "augustus": 8, "september": 9, "oktober": 10, "november": 11, "december": 12,
+           "jan": 1, "feb": 2, "mrt": 3, "apr": 4, "jun": 6, "jul": 7, "aug": 8, "sep": 9,
+           "okt": 10, "nov": 11, "dec": 12}
+KLEUREN = ("zwart", "wit", "rood", "blauw", "groen", "geel", "paars", "roze", "goud", "zilver", "grijs",
+           "black", "white", "red", "blue", "green", "yellow", "purple", "pink", "gold", "silver", "grey",
+           "gray", "titanium", "midnight", "starlight")
+GEBREKEN = [
+    ("Batterij", r"batterij|\baccu\b|battery"),
+    ("Scherm", r"scherm|display|\blcd\b"),
+    ("Achterkant", r"achterkant|achterglas|back\s*glass|achterzijde"),
+    ("Camera", r"camera"),
+    ("Face ID", r"face\s*id|faceid"),
+    ("Laadpoort", r"laadpoort|oplaadpoort|laadpunt|oplaadpunt"),
+    ("Behuizing", r"behuizing|\bframe\b"),
+    ("Speaker", r"speaker|luidspreker"),
+]
+ENKELE_SOORT = {"Batterij": "Alleen batterij", "Scherm": "Alleen scherm", "Achterkant": "Alleen achterkant"}
+GEEN_GEBREKEN = (r"geen\s+(?:gebrek\w*|defect\w*|problemen)|zonder\s+(?:gebrek\w*|defect\w*)|\bperfect\b|"
+                 r"\bprima\b|als\s+nieuw")
+ALGEMEEN_KAPOT = r"kapot|defect|gebarsten|beschadigd|\bstuk\b|gebrek"
+CAT_WOORDEN = [
+    ("Benzine", r"benzine|getankt|tanken|\btank\w*|diesel|brandstof"),
+    ("Verzending", r"verzend\w*|postnl|\bdhl\b|\bdpd\b|pakket|\bpost\b"),
+    ("Gereedschap", r"gereedschap|schroevendraaier|heteluchtpistool|soldeer\w*"),
+    ("Verpakking", r"verpakking|doosje|doosjes|bubbelplastic|\bdozen\b"),
+]
+INTENT_VERKOOP = r"\b(?:verkocht|verkoop|verkopen)\b"
+INTENT_INKOOP = r"\b(?:gekocht|kocht|inkoop|ingekocht|koop|aangeschaft|opgehaald)\b"
+INTENT_KOSTEN = (r"\b(?:getankt|tanken|tank|benzine|diesel|brandstof|kosten|uitgegeven|postnl|dhl|"
+                 r"gereedschap|verpakking|verzending|verzendkosten)\b")
+JA = {"ja", "j", "yes", "y", "ok", "oke", "okay", "klopt", "prima", "goed", "👍", "jep", "jawel", "doe maar"}
+NEE = {"nee", "n", "no", "nope", "nee."}
+
+
+def knip(tekst, span):
+    return tekst[:span[0]] + " " + tekst[span[1]:]
+
+
+def herken_intent(low):
+    if re.search(INTENT_VERKOOP, low):
+        return "verkoop"
+    if re.search(INTENT_INKOOP, low):
+        return "inkoop"
+    if re.search(INTENT_KOSTEN, low):
+        return "kosten"
+    return None
+
+
+def serie_patronen(series):
+    uit = []
+    for naam in series:
+        low = naam.lower()
+        if low.startswith("iphone "):
+            rest = [re.escape(t) for t in low.split()[1:]]
+            kern = r"[\s\-]*".join(rest)
+            voor = r"iphone[\s\-]*" if len(rest) == 1 else r"(?:iphone[\s\-]*)?"
+            uit.append((naam, r"(?<![a-z0-9])" + voor + kern + r"(?![a-z0-9])"))
+        elif low.startswith("playstation"):
+            uit.append((naam, r"(?<![a-z0-9])(?:playstation[\s\-]*5|ps[\s\-]*5)(?![a-z0-9])"))
+        elif low.startswith("combinatie"):
+            uit.append((naam, r"\bcombinatie\b"))
+        else:
+            uit.append((naam, r"(?<![a-z0-9])" + r"[\s\-]*".join(re.escape(t) for t in low.split())
+                        + r"(?![a-z0-9])"))
+    return uit
+
+
+def vind_serie(low, series):
+    """Geeft (seriesnaam, (begin, eind)) van de langste treffer, of (None, None)."""
+    beste, span = None, None
+    for naam, patroon in serie_patronen(series):
+        for m in re.finditer(patroon, low):
+            if span is None or (m.end() - m.start()) > (span[1] - span[0]):
+                beste, span = naam, (m.start(), m.end())
+    return beste, span
+
+
+def vind_datum(low, vandaag):
+    """Geeft (datum|None, tekst zonder datumwoorden)."""
+    for woord, dagen in (("eergisteren", 2), ("gisteren", 1), ("vandaag", 0)):
+        m = re.search(r"\b" + woord + r"\b", low)
+        if m:
+            return vandaag - dt.timedelta(days=dagen), knip(low, m.span())
+    m = re.search(r"(?<![\w.,])(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?(?![\w])", low)
+    maand_namen = "|".join(sorted(MAANDEN, key=len, reverse=True))
+    m2 = re.search(r"(?<![\w])(\d{1,2})\s+(" + maand_namen + r")\b(?:\s+(\d{4}))?", low)
+    for tr, (dag, maand, jaar) in ((m, (m and m.group(1), m and m.group(2), m and m.group(3))),
+                                    (m2, (m2 and m2.group(1), m2 and MAANDEN.get(m2.group(2)),
+                                          m2 and m2.group(3)))):
+        if not tr:
+            continue
+        try:
+            dag, maand = int(dag), int(maand)
+            if jaar:
+                jaar = int(jaar) + (2000 if int(jaar) < 100 else 0)
+                d = dt.date(jaar, maand, dag)
+            else:
+                d = dt.date(vandaag.year, maand, dag)
+                if d > vandaag:
+                    d = dt.date(vandaag.year - 1, maand, dag)
+            return d, knip(low, tr.span())
+        except ValueError:
+            continue
+    return None, low
+
+
+BEDRAG = re.compile(r"(?<!\w)(€\s*)?(\d{1,3}(?:\.\d{3})+|\d+)(?:,(\d{1,2})|\.(\d{1,2})(?!\d))?"
+                    r"(\s*(?:€|euro\b|eur\b|,-))?")
+
+
+def bedragen(tekst):
+    """Lijst van (waarde, met_euroteken) in volgorde van voorkomen."""
+    uit = []
+    for m in BEDRAG.finditer(tekst):
+        hele = m.group(2).replace(".", "")
+        cent = m.group(3) or m.group(4) or ""
+        waarde = float(hele + ("." + cent if cent else ""))
+        uit.append((waarde, bool(m.group(1) or m.group(5))))
+    return uit
+
+
+def bedrag_uit(tekst, eerste=False):
+    """Geeft (waarde|None, onduidelijk)."""
+    if re.search(r"\bgratis\b", tekst):
+        return 0.0, False
+    lijst = bedragen(tekst)
+    if not lijst:
+        return None, False
+    if eerste or len(lijst) == 1:
+        return lijst[0][0], False
+    gemerkt = [x for x in lijst if x[1]]
+    if len(gemerkt) == 1:
+        return gemerkt[0][0], False
+    return None, True
+
+
+def vind_onderdelen(low):
+    """Geeft (bedrag|None, tekst zonder die zin)."""
+    patronen = (r"onderdel\w*\W{0,3}(?:kosten|kostte|was|voor|van|:)?\W{0,3}€?\s*(\d+(?:[.,]\d{1,2})?)(?:\s*(?:euro|eur|€))?",
+                r"€?\s*(\d+(?:[.,]\d{1,2})?)\s*(?:euro|eur|€)?\s*(?:aan|voor)\s*onderdel\w*")
+    for p in patronen:
+        m = re.search(p, low)
+        if m:
+            return float(m.group(1).replace(",", ".")), knip(low, m.span())
+    return None, low
+
+
+def bepaal_soort(gebr, geen, rest):
+    """Geeft (soort, gebreken-tekst)."""
+    if rest:
+        return "Restpartij (gratis)", "Restpartij"
+    if geen:
+        return "Geen gebreken", "Geen gebreken"
+    if len(gebr) == 1 and gebr[0] in ENKELE_SOORT:
+        return ENKELE_SOORT[gebr[0]], gebr[0]
+    if len(gebr) >= 2:
+        return "Meerdere reparaties", ", ".join([gebr[0]] + [g.lower() for g in gebr[1:]])
+    if len(gebr) == 1:
+        return "Overig gebrek", gebr[0]
+    return None, None
+
+
+def herken_gebreken(low):
+    gebr = [naam for naam, p in GEBREKEN if re.search(p, low)]
+    geen = bool(re.search(GEEN_GEBREKEN, low))
+    rest = bool(re.search(r"restpartij|\bstapel\b", low))
+    return gebr, geen, rest
+
+
+def parse_bericht(tekst, ctx):
+    """Haalt alles uit een bericht wat we herkennen. Geeft een dict met alleen gevonden velden."""
+    low = " ".join(tekst.lower().split())
+    gevonden = {}
+    d, low = vind_datum(low, ctx["vandaag"])
+    if d:
+        gevonden["datum"] = d.isoformat()
+    serie, span = vind_serie(low, ctx["series"])
+    if serie:
+        gevonden["serie"] = serie
+        low = knip(low, span)
+    m = re.search(r"(?<![\w])(\d{2,4})\s*(gb|tb)\b", low)
+    extra = []
+    if m:
+        extra.append(f"{m.group(1)} {m.group(2).upper()}")
+        low = knip(low, m.span())
+    m = re.search(r"\b(" + "|".join(KLEUREN) + r")\b", low)
+    if m:
+        extra.append(m.group(1))
+        low = knip(low, m.span())
+    if extra:
+        gevonden["extra"] = " ".join(extra)
+    gebr, geen, rest = herken_gebreken(low)
+    soort, gebrek = bepaal_soort(gebr, geen, rest)
+    if soort:
+        gevonden["soort"], gevonden["gebrek"] = soort, gebrek
+    elif re.search(ALGEMEEN_KAPOT, low):
+        gevonden["soort"], gevonden["gebrek"] = "Overig gebrek", None
+    ond, low = vind_onderdelen(low)
+    if ond is not None:
+        gevonden["onderdelen"] = ond
+    elif re.search(r"geen\s+onderdelen|zonder\s+onderdelen", low):
+        gevonden["onderdelen"] = 0.0
+    prijs, onduidelijk = bedrag_uit(low)
+    if prijs is not None:
+        gevonden["prijs"] = prijs
+    elif onduidelijk:
+        gevonden["onduidelijk"] = True
+    for cat, p in CAT_WOORDEN:
+        if re.search(p, low):
+            gevonden["categorie"] = cat
+            break
+    return gevonden
+
+
+# --------------------------------------------------------------- sheetdata
+def rij_waarde(rij, kol):
+    """kol = letter A..Q"""
+    i = ord(kol) - 65
+    return rij[i] if i < len(rij) else ""
+
+
+def is_leeg(x):
+    return x is None or (isinstance(x, str) and not x.strip())
+
+
+def voorraad(rijen):
+    """[(rijnummer, rij)] van toestellen die nog niet verkocht zijn."""
+    uit = []
+    for i, rij in enumerate(rijen[1:], start=2):
+        if is_leeg(rij_waarde(rij, "C")):
+            continue
+        if is_leeg(rij_waarde(rij, "J")) and is_leeg(rij_waarde(rij, "B")):
+            uit.append((i, rij))
+    return uit
+
+
+def eerste_vrije_rij(rijen):
+    laatste = 1
+    for i, rij in enumerate(rijen[1:], start=2):
+        if any(not is_leeg(rij_waarde(rij, k)) for k in "ACDEG"):
+            laatste = i
+    return laatste + 1
+
+
+def beschrijf_rij(nr, rij):
+    d = rij_waarde(rij, "A")
+    datum = datum_nl(van_serienummer(d)) if getal(d) is not None else "?"
+    prijs = getal(rij_waarde(rij, "G"))
+    delen = [str(rij_waarde(rij, "C")).strip()]
+    if not is_leeg(rij_waarde(rij, "E")):
+        delen.append(str(rij_waarde(rij, "E")))
+    delen.append(f"gekocht {datum}" + (f" voor {eur(prijs)}" if prijs is not None else ""))
+    return " · ".join(delen)
+
+
+def voorstel_onderdelen(rijen, serie, soort):
+    """Geeft None of dict(bedrag, aantal, laag, hoog, exact)."""
+    def waarden(filter_serie):
+        uit = []
+        for rij in rijen[1:]:
+            if rij_waarde(rij, "E") != soort:
+                continue
+            if filter_serie and rij_waarde(rij, "D") != serie:
+                continue
+            h = getal(rij_waarde(rij, "H"))
+            if h:
+                uit.append(h)
+        return uit
+    exact = waarden(True)
+    if exact:
+        return {"bedrag": exact[-1], "aantal": len(exact), "laag": min(exact), "hoog": max(exact), "exact": True}
+    ruim = waarden(False)
+    if ruim:
+        return {"bedrag": round(median(ruim), 2), "aantal": len(ruim), "laag": min(ruim), "hoog": max(ruim),
+                "exact": False}
+    return None
+
+
+def voorraad_tekst(rijen):
+    tel = {}
+    for _, rij in voorraad(rijen):
+        s = rij_waarde(rij, "D") or str(rij_waarde(rij, "C")).strip()
+        tel[s] = tel.get(s, 0) + 1
+    if not tel:
+        return "Er staat niets op voorraad."
+    regels = [f"• {s}: {n}" for s, n in sorted(tel.items())]
+    return f"Op voorraad ({sum(tel.values())} toestellen):\n" + "\n".join(regels)
+
+
+HULP = (
+    "Ik noteer inkoop, verkoop en kosten in de sheet. Voorbeelden:\n"
+    "• gekocht iPhone 13 Pro Max 128GB alleen batterij 225\n"
+    "• verkocht iPhone 14 voor 250\n"
+    "• 50 euro getankt\n"
+    "Je mag een datum noemen (gisteren, 15-12, 15 december). Ontbreekt er iets, dan vraag ik het.\n"
+    "Ik schrijf pas na jouw 'ja'.\n\n"
+    "Opdrachten: /voorraad toont wat er op voorraad staat, /ongedaan haalt je laatste invoer weg, "
+    "/annuleer stopt waar je mee bezig bent."
+)
+
+
+# ---------------------------------------------------------------- gesprek
+def nieuw_gesprek(soort):
+    return {"soort": soort, "data": {}, "wacht": None, "kandidaten": [], "voorstel": None}
+
+
+def merge(conv, gevonden):
+    d = conv["data"]
+    for k, v in gevonden.items():
+        if k == "onduidelijk":
+            d["onduidelijk"] = True
+        else:
+            d[k] = v
+    if "prijs" in gevonden:
+        d.pop("onduidelijk", None)
+
+
+def samenvatting(conv, ctx):
+    d, s = conv["data"], conv["soort"]
+    datum = datum_nl(dt.date.fromisoformat(d["datum"])) if d.get("datum") else datum_nl(ctx["vandaag"])
+    if s == "inkoop":
+        model = d["serie"] + (f" {d['extra']}" if d.get("extra") else "")
+        regels = ["Inkoop noteren?", f"• Datum: {datum}", f"• Model: {model}",
+                  f"• Soort: {d['soort']}" + (f" ({d['gebrek']})" if d.get("gebrek") and d["gebrek"] != d["soort"] else ""),
+                  f"• Inkoopprijs: {eur(d['prijs'])}"]
+        if d.get("onderdelen"):
+            regels.append(f"• Onderdelen: {eur(d['onderdelen'])}")
+        regels.append(f"• Wie: {ctx['wie']}")
+    elif s == "verkoop":
+        rij = ctx["rijen"][d["rij"] - 1]
+        regels = ["Verkoop noteren?", f"• Datum: {datum}", f"• Toestel: {beschrijf_rij(d['rij'], rij)}",
+                  f"• Verkoopprijs: {eur(d['prijs'])}"]
+        ink = getal(rij_waarde(rij, "G"))
+        if ink is not None:
+            kosten = ink + (getal(rij_waarde(rij, "H")) or 0)
+            regels.append(f"• Winst: {eur(d['prijs'] - kosten)}")
+    else:
+        regels = ["Kosten noteren?", f"• Datum: {datum}", f"• Categorie: {d['categorie']}",
+                  f"• Omschrijving: {d.get('omschrijving') or d['categorie']}", f"• Bedrag: {eur(d['prijs'])}",
+                  f"• Wie: {ctx['wie']}"]
+    return "\n".join(regels + ["", "Klopt dit? Antwoord ja of nee."])
+
+
+def maak_actie(conv, ctx):
+    d, s = conv["data"], conv["soort"]
+    datum = d.get("datum") or ctx["vandaag"].isoformat()
+    if s == "inkoop":
+        model = d["serie"] + (f" {d['extra']}" if d.get("extra") else "")
+        return {"type": "inkoop", "datum": datum, "model": model, "serie": d["serie"], "soort": d["soort"],
+                "gebrek": d.get("gebrek") or "", "prijs": d["prijs"], "onderdelen": d.get("onderdelen") or 0.0,
+                "wie": ctx["wie"]}
+    if s == "verkoop":
+        return {"type": "verkoop", "rij": d["rij"], "datum": datum, "prijs": d["prijs"]}
+    return {"type": "kosten", "datum": datum, "wie": ctx["wie"], "omschrijving": d.get("omschrijving") or d["categorie"],
+            "categorie": d["categorie"], "prijs": d["prijs"]}
+
+
+def kandidaten_voor(conv, ctx):
+    d = conv["data"]
+    gevonden = [(nr, rij) for nr, rij in voorraad(ctx["rijen"]) if rij_waarde(rij, "D") == d["serie"]]
+    for filt in (d.get("soort") and ("E", d["soort"]), d.get("extra") and ("C", d["extra"])):
+        if filt and len(gevonden) > 1:
+            kol, waarde = filt
+            smal = [(nr, r) for nr, r in gevonden
+                    if (rij_waarde(r, kol) == waarde if kol == "E"
+                        else all(w in str(rij_waarde(r, kol)).lower() for w in waarde.lower().split()))]
+            if smal:
+                gevonden = smal
+    return gevonden
+
+
+def volgende(conv, ctx):
+    """Bepaalt de volgende vraag. Geeft (antwoord, conv, actie)."""
+    d, s = conv["data"], conv["soort"]
+    if s in ("inkoop", "verkoop") and not d.get("serie"):
+        conv["wacht"] = "serie"
+        return ("Welk model is het? Bijvoorbeeld iPhone 13 Pro Max." if s == "inkoop"
+                else "Welk toestel is verkocht? Bijvoorbeeld iPhone 14."), conv, None
+    if s == "inkoop":
+        if not d.get("soort"):
+            conv["wacht"] = "soort"
+            return "Welke gebreken heeft hij? Bijvoorbeeld 'batterij', 'scherm en achterkant' of 'geen gebreken'.", conv, None
+        if d["soort"] == "Overig gebrek" and not d.get("gebrek"):
+            conv["wacht"] = "gebrek"
+            return "Welk gebrek is het precies?", conv, None
+        if d.get("prijs") is None:
+            conv["wacht"] = "prijs"
+            extra = " Ik zie meerdere bedragen, welke is de inkoopprijs?" if d.get("onduidelijk") else ""
+            return ("Wat was de inkoopprijs?" + extra), conv, None
+        if d["soort"] not in GEEN_ONDERDELEN and "onderdelen" not in d:
+            v = voorstel_onderdelen(ctx["rijen"], d["serie"], d["soort"])
+            conv["wacht"] = "onderdelen"
+            conv["voorstel"] = v["bedrag"] if v else None
+            if v:
+                waar = (f"voor deze combinatie ({d['serie']}, {d['soort'].lower()})" if v["exact"]
+                        else f"voor '{d['soort'].lower()}' bij andere modellen")
+                bijz = f", {v['aantal']}x eerder" + (f" tussen {eur(v['laag'])} en {eur(v['hoog'])}" if v["laag"] != v["hoog"] else "")
+                return (f"Onderdelen: {'laatst' if v['exact'] else 'gemiddeld'} {eur(v['bedrag'])} {waar}{bijz}. "
+                        f"Zelfde bedrag? Antwoord ja, een ander bedrag of 'geen'."), conv, None
+            return "Wat kostten de onderdelen? Antwoord met een bedrag of 'geen'.", conv, None
+    elif s == "verkoop":
+        if not d.get("rij"):
+            kand = kandidaten_voor(conv, ctx)
+            if not kand:
+                conv["wacht"] = "serie"
+                d.pop("serie", None)
+                return (f"Ik vind geen {ctx['serie_gevraagd']} op voorraad.\n" + voorraad_tekst(ctx["rijen"])
+                        + "\nWelk toestel bedoel je?"), conv, None
+            if len(kand) == 1:
+                d["rij"] = kand[0][0]
+            else:
+                conv["wacht"], conv["kandidaten"] = "keuze", [nr for nr, _ in kand][:9]
+                regels = [f"{i}. {beschrijf_rij(nr, r)}" for i, (nr, r) in enumerate(kand[:9], 1)]
+                return "Welke bedoel je? Antwoord met het nummer.\n" + "\n".join(regels), conv, None
+        if d.get("prijs") is None:
+            conv["wacht"] = "prijs"
+            extra = " Ik zie meerdere bedragen, welke is de verkoopprijs?" if d.get("onduidelijk") else ""
+            return ("Voor hoeveel is hij verkocht?" + extra), conv, None
+    else:
+        if d.get("prijs") is None:
+            conv["wacht"] = "prijs"
+            return "Hoeveel euro was het?", conv, None
+        if not d.get("categorie"):
+            conv["wacht"] = "categorie"
+            return "Welke categorie? " + ", ".join(CATEGORIEEN) + ".", conv, None
+    conv["wacht"] = "bevestig"
+    return samenvatting(conv, ctx), conv, None
+
+
+def antwoord_op(conv, tekst, ctx):
+    """Verwerkt een antwoord op de openstaande vraag. Geeft (antwoord, conv, actie)."""
+    wacht, d = conv["wacht"], conv["data"]
+    low = " ".join(tekst.lower().split()).rstrip(" .!")
+    if wacht == "bevestig":
+        if low in JA:
+            return None, None, maak_actie(conv, ctx)
+        if low in NEE:
+            return "Goed, niets genoteerd.", None, None
+        return "Antwoord ja om te noteren of nee om te stoppen.", conv, None
+    if wacht == "intent":
+        intent = herken_intent(low)
+        if not intent:
+            return "Is dit een inkoop, een verkoop of kosten?", conv, None
+        conv["soort"] = intent
+    elif wacht == "serie":
+        serie, _ = vind_serie(low, ctx["series"])
+        if not serie:
+            ctx["serie_gevraagd"] = tekst.strip()
+            return "Dat model ken ik niet. Typ bijvoorbeeld 'iPhone 13 Pro'.", conv, None
+        d["serie"] = serie
+        d.pop("rij", None)
+        ctx["serie_gevraagd"] = serie
+        merge(conv, {k: v for k, v in parse_bericht(tekst, ctx).items() if k in ("extra", "soort", "gebrek")})
+    elif wacht == "soort":
+        gebr, geen, rest = herken_gebreken(low)
+        soort, gebrek = bepaal_soort(gebr, geen, rest)
+        if not soort and re.fullmatch(r"(geen|niks|niets|nee|-)", low):
+            soort, gebrek = "Geen gebreken", "Geen gebreken"
+        if not soort:
+            soort, gebrek = "Overig gebrek", tekst.strip().capitalize()
+        d["soort"], d["gebrek"] = soort, gebrek
+    elif wacht == "gebrek":
+        d["gebrek"] = tekst.strip().capitalize()
+    elif wacht == "prijs":
+        waarde, _ = bedrag_uit(low, eerste=True)
+        if waarde is None:
+            return "Dat snap ik niet als bedrag. Typ bijvoorbeeld 225 of 225,50.", conv, None
+        d["prijs"] = waarde
+        d.pop("onduidelijk", None)
+    elif wacht == "onderdelen":
+        if low in JA and conv.get("voorstel") is not None:
+            d["onderdelen"] = conv["voorstel"]
+        elif re.fullmatch(r"(geen|niks|niets|0|-|geen onderdelen)", low):
+            d["onderdelen"] = 0.0
+        else:
+            waarde, _ = bedrag_uit(low, eerste=True)
+            if waarde is None:
+                return "Antwoord ja (zelfde bedrag), een bedrag, of 'geen'.", conv, None
+            d["onderdelen"] = waarde
+    elif wacht == "keuze":
+        m = re.fullmatch(r"(\d+)\.?", low)
+        if not m or not 1 <= int(m.group(1)) <= len(conv["kandidaten"]):
+            return "Antwoord met het nummer van het toestel.", conv, None
+        d["rij"] = conv["kandidaten"][int(m.group(1)) - 1]
+    elif wacht == "categorie":
+        keuze = None
+        if re.fullmatch(r"\d", low) and 1 <= int(low) <= len(CATEGORIEEN):
+            keuze = CATEGORIEEN[int(low) - 1]
+        for cat in CATEGORIEEN:
+            if low == cat.lower():
+                keuze = cat
+        for cat, p in CAT_WOORDEN:
+            if not keuze and re.search(p, low):
+                keuze = cat
+        if not keuze:
+            return "Kies uit: " + ", ".join(CATEGORIEEN) + ".", conv, None
+        d["categorie"] = keuze
+    return volgende(conv, ctx)
+
+
+def verwerk(tekst, conv, ctx):
+    """Hoofdingang. Geeft (antwoord, conv|None, actie|None). 'ongedaan' gaat als actie door."""
+    tekst = tekst.strip()
+    low = " ".join(tekst.lower().split())
+    ctx.setdefault("serie_gevraagd", "")
+    if low.startswith("/"):
+        cmd = low.split()[0].split("@")[0]
+        if cmd in ("/start", "/hulp", "/help"):
+            return "Hoi " + ctx["wie"] + "! " + HULP, conv, None
+        if cmd in ("/annuleer", "/stop", "/cancel"):
+            return ("Gestopt, niets genoteerd." if conv else "Er stond niets open."), None, None
+        if cmd == "/voorraad":
+            return voorraad_tekst(ctx["rijen"]), conv, None
+        if cmd == "/ongedaan":
+            return None, conv, {"type": "ongedaan"}
+        return "Die opdracht ken ik niet. Typ /hulp.", conv, None
+    intent = herken_intent(low)
+    if conv and conv.get("wacht") == "intent":
+        return antwoord_op(conv, tekst, ctx)
+    nieuw = intent in ("inkoop", "verkoop") or (intent == "kosten" and (not conv or conv.get("wacht") == "bevestig"))
+    if nieuw:
+        vervangen = bool(conv)
+        conv = nieuw_gesprek(intent)
+        gevonden = parse_bericht(tekst, ctx)
+        if intent == "kosten":
+            rest = re.sub(BEDRAG, " ", low)
+            rest = re.sub(r"\b(euro|eur|aan|van|voor|de|het|een|kosten|uitgegeven|betaald)\b", " ", rest)
+            gevonden["omschrijving"] = " ".join(rest.split()).capitalize() or None
+        merge(conv, gevonden)
+        ctx["serie_gevraagd"] = conv["data"].get("serie", "")
+        antw, conv, actie = volgende(conv, ctx)
+        if vervangen and antw:
+            antw = "(Vorige invoer laat ik vallen.)\n" + antw
+        return antw, conv, actie
+    if conv:
+        return antwoord_op(conv, tekst, ctx)
+    if low in JA or low in NEE:
+        return "Er staat niets open. Typ /hulp voor voorbeelden.", None, None
+    gevonden = parse_bericht(tekst, ctx)
+    if gevonden.get("serie") or gevonden.get("prijs") is not None:
+        conv = nieuw_gesprek(None)
+        merge(conv, gevonden)
+        conv["wacht"] = "intent"
+        return "Is dit een inkoop, een verkoop of kosten?", conv, None
+    return "Dat snap ik niet helemaal. Typ /hulp voor voorbeelden.", None, None
+
+
+# ------------------------------------------------------------ Google Sheet
+class Sheet:
+    def __init__(self):
+        import gspread
+        from google.oauth2.service_account import Credentials
+        tekst = os.environ.get("GOOGLE_SLEUTEL_JSON", "").strip()
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        if tekst:
+            cr = Credentials.from_service_account_info(json.loads(tekst), scopes=scopes)
+        else:
+            pad = Path(os.environ.get("SLEUTEL_PAD", str(MAP / "sleutel.json")))
+            cr = Credentials.from_service_account_file(str(pad), scopes=scopes)
+        self.sh = gspread.authorize(cr).open_by_key(geheim("SHEET_ID"))
+
+    def rijen(self):
+        ws = self.sh.worksheet(BLAD_TEL)
+        ruw = ws.get("A1:Q1000", value_render_option="UNFORMATTED_VALUE")
+        return [list(r) + [""] * (KOLOMMEN - len(r)) for r in ruw]
+
+    def lijsten(self):
+        ruw = self.sh.worksheet(BLAD_LIJSTEN).get("A2:B200")
+        series = [r[0] for r in ruw if r and r[0].strip()]
+        return series
+
+    def status_laden(self):
+        try:
+            tekst = self.sh.worksheet(BLAD_STATUS).acell("A2").value
+        except Exception:
+            raise BotFout("Blad 'Botstatus' ontbreekt: draai eerst --instellen")
+        try:
+            s = json.loads(tekst) if tekst else {}
+        except ValueError:
+            s = {}
+        s.setdefault("offset", 0)
+        s.setdefault("gesprekken", {})
+        s.setdefault("laatste", {})
+        s.setdefault("onbekend", [])
+        return s
+
+    def status_bewaren(self, status):
+        self.sh.worksheet(BLAD_STATUS).update(range_name="A2", values=[[json.dumps(status, ensure_ascii=False)]],
+                                              value_input_option="RAW")
+
+    def schrijf(self, actie):
+        """Voert een actie uit. Geeft (tekst, laatste-invoer) terug."""
+        d = dt.date.fromisoformat(actie["datum"]) if actie.get("datum") else None
+        if actie["type"] == "inkoop":
+            ws = self.sh.worksheet(BLAD_TEL)
+            r = eerste_vrije_rij(self.rijen())
+            ond = actie["onderdelen"] or ""
+            ws.batch_update([
+                {"range": f"A{r}", "values": [[serienummer(d)]]},
+                {"range": f"C{r}:H{r}", "values": [[actie["model"], actie["serie"], actie["soort"],
+                                                    actie["gebrek"], actie["prijs"], ond]]},
+                {"range": f"Q{r}", "values": [[actie["wie"]]]}], value_input_option="USER_ENTERED")
+            return (f"✅ Inkoop genoteerd in rij {r}: {actie['model']} voor {eur(actie['prijs'])}.",
+                    {"type": "inkoop", "rij": r, "model": actie["model"]})
+        if actie["type"] == "verkoop":
+            ws = self.sh.worksheet(BLAD_TEL)
+            r = actie["rij"]
+            huidig = ws.get(f"A{r}:J{r}", value_render_option="UNFORMATTED_VALUE")
+            rij = (huidig[0] if huidig else []) + [""] * 10
+            if not is_leeg(rij[9]) or not is_leeg(rij[1]):
+                raise BotFout("Dat toestel staat inmiddels als verkocht in de sheet. Niets aangepast.")
+            ws.batch_update([{"range": f"B{r}", "values": [[serienummer(d)]]},
+                             {"range": f"J{r}", "values": [[actie["prijs"]]]}], value_input_option="USER_ENTERED")
+            return (f"✅ Verkoop genoteerd in rij {r} voor {eur(actie['prijs'])}.",
+                    {"type": "verkoop", "rij": r, "prijs": actie["prijs"]})
+        ws = self.sh.worksheet(BLAD_KOSTEN)
+        r = len(ws.col_values(1)) + 1
+        ws.update(range_name=f"A{r}:E{r}", values=[[serienummer(d), actie["wie"], actie["omschrijving"],
+                                                    actie["categorie"], actie["prijs"]]],
+                  value_input_option="USER_ENTERED")
+        return (f"✅ Kosten genoteerd: {actie['categorie']} {eur(actie['prijs'])}.",
+                {"type": "kosten", "rij": r, "bedrag": actie["prijs"]})
+
+    def maak_ongedaan(self, laatste):
+        if not laatste:
+            return "Er is niets om ongedaan te maken."
+        r = laatste["rij"]
+        if laatste["type"] == "inkoop":
+            ws = self.sh.worksheet(BLAD_TEL)
+            rij = (ws.get(f"A{r}:Q{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * KOLOMMEN
+            if rij_waarde(rij, "C") != laatste["model"] or not is_leeg(rij_waarde(rij, "J")) \
+                    or not is_leeg(rij_waarde(rij, "B")):
+                return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
+            ws.batch_clear([f"A{r}", f"C{r}:H{r}", f"Q{r}"])
+            return f"Inkoop in rij {r} weggehaald."
+        if laatste["type"] == "verkoop":
+            ws = self.sh.worksheet(BLAD_TEL)
+            rij = (ws.get(f"A{r}:J{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * KOLOMMEN
+            if getal(rij_waarde(rij, "J")) != laatste["prijs"]:
+                return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
+            ws.batch_clear([f"B{r}", f"J{r}"])
+            return f"Verkoop in rij {r} teruggedraaid, het toestel staat weer op voorraad."
+        ws = self.sh.worksheet(BLAD_KOSTEN)
+        rij = (ws.get(f"A{r}:E{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * 5
+        if getal(rij[4]) != laatste["bedrag"]:
+            return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
+        ws.batch_clear([f"A{r}:E{r}"])
+        return f"Kostenregel {r} weggehaald."
+
+    def instellen(self):
+        namen = [w.title for w in self.sh.worksheets()]
+        meld = []
+        if BLAD_KOSTEN not in namen:
+            ws = self.sh.add_worksheet(BLAD_KOSTEN, rows=1000, cols=8)
+            ws.update(range_name="A1:E1", values=[["Datum", "Wie", "Omschrijving", "Categorie", "Bedrag"]])
+            ws.update(range_name="G1:G2", values=[["Totaal kosten"], ["=SUM(E2:E)"]], value_input_option="USER_ENTERED")
+            sid = ws.id
+            self.sh.batch_update({"requests": [
+                {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1},
+                                "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                                "fields": "userEnteredFormat.textFormat.bold"}},
+                {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 6, "endColumnIndex": 7},
+                                "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                                "fields": "userEnteredFormat.textFormat.bold"}},
+                {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 1},
+                                "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "dd-mm-yyyy"}}},
+                                "fields": "userEnteredFormat.numberFormat"}},
+                {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": 4, "endColumnIndex": 5},
+                                "cell": {"userEnteredFormat": {"numberFormat": {"type": "CURRENCY", "pattern": "€ #,##0.00"}}},
+                                "fields": "userEnteredFormat.numberFormat"}},
+                {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": 6, "endColumnIndex": 7},
+                                "cell": {"userEnteredFormat": {"numberFormat": {"type": "CURRENCY", "pattern": "€ #,##0.00"}}},
+                                "fields": "userEnteredFormat.numberFormat"}},
+                {"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": 3, "endColumnIndex": 4},
+                                       "rule": {"condition": {"type": "ONE_OF_LIST",
+                                                              "values": [{"userEnteredValue": c} for c in CATEGORIEEN]},
+                                                "showCustomUi": True, "strict": False}}},
+                {"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {"frozenRowCount": 1}},
+                                           "fields": "gridProperties.frozenRowCount"}},
+                {"autoResizeDimensions": {"dimensions": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": 0, "endIndex": 7}}}]})
+            meld.append("Blad Kosten aangemaakt")
+        if BLAD_STATUS not in namen:
+            ws = self.sh.add_worksheet(BLAD_STATUS, rows=10, cols=2)
+            ws.update(range_name="A1", values=[["Technisch blad van de bot (onthoudt waar hij gebleven is). Niet wijzigen."]])
+            meld.append("Blad Botstatus aangemaakt")
+        return meld or ["Alles bestond al"]
+
+
+# ---------------------------------------------------------------- Telegram
+def telegram(methode, **velden):
+    url = f"https://api.telegram.org/bot{geheim('TELEGRAM_BOT_TOKEN')}/{methode}"
+    req = urllib.request.Request(url, data=json.dumps(velden).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            antw = json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            antw = json.load(e)
+        except Exception:
+            antw = {"ok": False, "description": f"HTTP {e.code}"}
+    except urllib.error.URLError as e:
+        raise BotFout(f"Telegram onbereikbaar bij {methode}: {e.reason}")
+    if not antw.get("ok"):
+        raise BotFout(f"Telegram weigert {methode}: {antw.get('description')}")
+    return antw["result"]
+
+
+def stuur(chat, tekst):
+    telegram("sendMessage", chat_id=int(chat), text=tekst[:4000])
+
+
+def vandaag_nl():
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.datetime.now(ZoneInfo("Europe/Amsterdam")).date()
+    except Exception:
+        return dt.date.today()
+
+
+def gesprek_verlopen(conv):
+    try:
+        t = dt.datetime.fromisoformat(conv["bijgewerkt"])
+    except Exception:
+        return True
+    return (dt.datetime.now(dt.timezone.utc) - t) > dt.timedelta(hours=GESPREK_GELDIG_UUR)
+
+
+def draai():
+    sheet = Sheet()
+    status = sheet.status_laden()
+    toegestaan = toegestane_chats()
+    updates = telegram("getUpdates", offset=status["offset"], timeout=0, allowed_updates=["message"])
+    print(f"{len(updates)} nieuw(e) bericht(en)")
+    series = sheet.lijsten()
+    rijen = None
+    for u in updates:
+        status["offset"] = u["update_id"] + 1
+        m = u.get("message")
+        if not m or "text" not in m:
+            sheet.status_bewaren(status)
+            continue
+        chat = str(m["chat"]["id"])
+        try:
+            if chat not in toegestaan:
+                if chat not in status["onbekend"]:
+                    status["onbekend"].append(chat)
+                    stuur(chat, f"Hoi! Je staat nog niet op de lijst. Geef dit nummer door aan de beheerder: {chat}")
+                continue
+            if rijen is None:
+                rijen = sheet.rijen()
+            conv = status["gesprekken"].get(chat)
+            if conv and gesprek_verlopen(conv):
+                conv = None
+            ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": toegestaan[chat]}
+            antw, conv, actie = verwerk(m["text"], conv, ctx)
+            if actie and actie["type"] == "ongedaan":
+                antw = sheet.maak_ongedaan(status["laatste"].pop(chat, None))
+                rijen = sheet.rijen()
+            elif actie:
+                antw, laatste = sheet.schrijf(actie)
+                status["laatste"][chat] = laatste
+                rijen = sheet.rijen()
+            if conv:
+                conv["bijgewerkt"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                status["gesprekken"][chat] = conv
+            else:
+                status["gesprekken"].pop(chat, None)
+            if antw:
+                stuur(chat, antw)
+        except BotFout as e:
+            print("Fout:", e)
+            status["gesprekken"].pop(chat, None)
+            try:
+                stuur(chat, f"Dat lukte niet: {e}")
+            except Exception:
+                pass
+        except Exception as e:
+            print("Onverwachte fout:", type(e).__name__, e)
+            status["gesprekken"].pop(chat, None)
+            try:
+                stuur(chat, "Er ging iets mis aan mijn kant. Probeer het later opnieuw.")
+            except Exception:
+                pass
+        finally:
+            sheet.status_bewaren(status)
+
+
+def proef(berichten):
+    sheet = Sheet()
+    series, rijen = sheet.lijsten(), sheet.rijen()
+    conv = None
+    for tekst in berichten:
+        ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": "Proef"}
+        antw, conv, actie = verwerk(tekst, conv, ctx)
+        print(f"\n> {tekst}")
+        if antw:
+            print(antw)
+        if actie:
+            print("[zou schrijven:]", json.dumps(actie, ensure_ascii=False))
+
+
+def chatnummers():
+    for u in telegram("getUpdates", timeout=0):
+        m = u.get("message")
+        if m:
+            print(m["chat"]["id"], "|", m["from"].get("first_name"), "|", (m.get("text") or "")[:30])
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    lees_env()
+    ap = argparse.ArgumentParser(description="Cijfermannetje")
+    ap.add_argument("--proef", nargs="+", metavar="TEKST")
+    ap.add_argument("--instellen", action="store_true")
+    ap.add_argument("--chatnummers", action="store_true")
+    a = ap.parse_args()
+    try:
+        if a.instellen:
+            print("\n".join(Sheet().instellen()))
+        elif a.chatnummers:
+            chatnummers()
+        elif a.proef:
+            proef(a.proef)
+        else:
+            draai()
+    except BotFout as e:
+        print("FOUT:", e)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

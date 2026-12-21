@@ -1,0 +1,5 @@
+.env
+sleutel.json
+*.json
+__pycache__/
+!tests/*.json

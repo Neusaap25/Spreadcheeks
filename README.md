@@ -1,0 +1,52 @@
+# Cijfermannetje
+
+Telegram-bot die inkoop, verkoop en kosten in een Google Sheet zet.
+
+## Gebruik (in Telegram)
+
+| Je typt | Wat er gebeurt |
+|---|---|
+| `gekocht iPhone 13 Pro Max 128GB alleen batterij 225` | nieuwe rij op het blad Telefoons; de bot stelt de onderdelenprijs voor uit eerdere rijen |
+| `verkocht iPhone 14 voor 250` | zoekt het toestel op voorraad, vult verkoopdatum en -prijs in; bij meerdere treffers vraagt hij welke |
+| `50 euro getankt` | nieuwe regel op het blad Kosten (categorie Benzine) |
+| `/voorraad` | wat er nu op voorraad staat |
+| `/ongedaan` | haalt de laatste invoer van jou weg |
+| `/annuleer` | stopt waar je mee bezig bent |
+
+De bot schrijft pas na jouw `ja`. Datums: standaard vandaag; `gisteren`, `15-12` en `15 december` werken ook.
+Kolom Wie (Q) laat zien wie een inkoop heeft genoteerd.
+
+## Hoe het werkt
+
+- `cijfermannetje.py` haalt nieuwe berichten op, begrijpt ze met vaste regels (geen externe AI-dienst)
+  en schrijft via een Google-service-account in de sheet.
+- Alleen chats in `TOEGESTANE_CHATS` worden bediend (formaat `123:Anna,456:Piet`).
+- Gesprekken en de leespositie van Telegram staan in het blad **Botstatus** (niet wijzigen).
+- Draait het niet, dan blijven berichten bij Telegram wachten en komen ze bij de volgende run aan de beurt.
+
+## Instellingen
+
+In `.env` (lokaal, staat in `.gitignore`) of als GitHub-secret:
+`TELEGRAM_BOT_TOKEN`, `SHEET_ID`, `TOEGESTANE_CHATS`, en `GOOGLE_SLEUTEL_JSON` (de inhoud van `sleutel.json`;
+lokaal volstaat het bestand `sleutel.json` naast het script).
+
+## Opdrachten
+
+```
+python cijfermannetje.py                      # verwerk nieuwe berichten
+python cijfermannetje.py --proef "tekst" ...  # uitproberen, schrijft niets
+python cijfermannetje.py --chatnummers        # wie heeft de bot een bericht gestuurd
+python cijfermannetje.py --instellen          # bladen Kosten en Botstatus aanmaken (eenmalig, gedaan)
+python -m unittest discover -s tests          # tests
+```
+
+## Iemand toevoegen
+
+1. De ander stuurt de bot een bericht. Een onbekende krijgt zijn chatnummer terug.
+2. Zet `nummer:Naam` erbij in `TOEGESTANE_CHATS` (lokaal in `.env`, en in het GitHub-secret).
+
+## Beperkingen
+
+- Nieuwe rijen komen op de eerste vrije plek onder de laatste ingevulde rij van het blad Telefoons.
+  De sheet heeft 1000 rijen; daarna moet je zelf rijen toevoegen.
+- Een gesprek dat een dag stil ligt, vervalt.

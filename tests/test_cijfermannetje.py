@@ -1,0 +1,261 @@
+import datetime as dt
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import cijfermannetje as c  # noqa: E402
+
+SERIES = ["iPhone 6", "iPhone 8", "iPhone 8 Plus", "iPhone X", "iPhone XS", "iPhone XS Max", "iPhone 11",
+          "iPhone 11 Pro", "iPhone 11 Pro Max", "iPhone 13", "iPhone 13 mini", "iPhone 13 Pro", "iPhone 13 Pro Max",
+          "iPhone 14", "iPhone 14 Pro", "iPhone 16e", "Combinatie / onderdelen", "PlayStation 5"]
+VANDAAG = dt.date(2026, 12, 21)
+
+
+def rij(datum, model, serie, soort, gebrek, inkoop, ond="", verkocht=""):
+    r = [""] * 17
+    r[0] = c.serienummer(datum) if datum else ""
+    r[2], r[3], r[4], r[5], r[6], r[7], r[9] = model, serie, soort, gebrek, inkoop, ond, verkocht
+    return r
+
+
+def rijen():
+    kop = ["Inkoopdatum"] + [""] * 16
+    return [kop,
+            rij(dt.date(2026, 1, 5), "IPhone 13 pro max", "iPhone 13 Pro Max", "Alleen batterij", "Batterij", 220, 16.89),
+            rij(dt.date(2026, 2, 5), "IPhone 13 pro max", "iPhone 13 Pro Max", "Alleen batterij", "Batterij", 230, 13.97),
+            rij(dt.date(2026, 3, 5), "IPhone 14 pro", "iPhone 14 Pro", "Geen gebreken", "Geen gebreken", 400, "", 480),
+            rij(dt.date(2026, 4, 5), "IPhone 14 pro 128 GB", "iPhone 14 Pro", "Geen gebreken", "Geen gebreken", 410),
+            rij(dt.date(2026, 5, 5), "IPhone 14 pro 256 GB", "iPhone 14 Pro", "Geen gebreken", "Geen gebreken", 430),
+            rij(dt.date(2026, 6, 5), "IPhone 14", "iPhone 14", "Alleen scherm", "Scherm", 200, 40)]
+
+
+def ctx(**extra):
+    d = {"vandaag": VANDAAG, "series": SERIES, "rijen": rijen(), "wie": "Anna"}
+    d.update(extra)
+    return d
+
+
+def gesprek(*berichten, cx=None):
+    cx = cx or ctx()
+    conv, antwoorden, actie = None, [], None
+    for b in berichten:
+        antw, conv, actie = c.verwerk(b, conv, cx)
+        antwoorden.append(antw)
+    return antwoorden, conv, actie
+
+
+class Herkennen(unittest.TestCase):
+    def test_langste_serie_wint(self):
+        self.assertEqual(c.vind_serie("iphone 13 pro max 128gb", SERIES)[0], "iPhone 13 Pro Max")
+        self.assertEqual(c.vind_serie("iphone 13 pro", SERIES)[0], "iPhone 13 Pro")
+        self.assertEqual(c.vind_serie("iphone 13", SERIES)[0], "iPhone 13")
+        self.assertEqual(c.vind_serie("iphone xs max", SERIES)[0], "iPhone XS Max")
+        self.assertEqual(c.vind_serie("iphone 16e", SERIES)[0], "iPhone 16e")
+
+    def test_iphone_woord_mag_ontbreken_bij_toevoeging(self):
+        self.assertEqual(c.vind_serie("een 13 pro max gekocht", SERIES)[0], "iPhone 13 Pro Max")
+        self.assertIsNone(c.vind_serie("gekocht voor 13 euro", SERIES)[0])
+        self.assertEqual(c.vind_serie("ps5 gekocht", SERIES)[0], "PlayStation 5")
+
+    def test_bedragen(self):
+        self.assertEqual(c.bedragen("1.250,50 euro"), [(1250.5, True)])
+        self.assertEqual(c.bedragen("13.97"), [(13.97, False)])
+        self.assertEqual(c.bedragen("€225,-"), [(225.0, True)])
+        self.assertEqual(c.bedrag_uit("225 en 30")[1], True)
+        self.assertEqual(c.bedrag_uit("225 en €30"), (30.0, False))
+
+    def test_datums(self):
+        self.assertEqual(c.vind_datum("gisteren gekocht", VANDAAG)[0], dt.date(2026, 12, 20))
+        self.assertEqual(c.vind_datum("op 15-12", VANDAAG)[0], dt.date(2026, 12, 15))
+        self.assertEqual(c.vind_datum("15 december", VANDAAG)[0], dt.date(2026, 12, 15))
+        self.assertEqual(c.vind_datum("op 30-12", VANDAAG)[0], dt.date(2025, 12, 30))
+        self.assertEqual(c.vind_datum("1-2-2026", VANDAAG)[0], dt.date(2026, 2, 1))
+        self.assertIsNone(c.vind_datum("225 euro", VANDAAG)[0])
+
+    def test_soort(self):
+        self.assertEqual(c.bepaal_soort(*c.herken_gebreken("alleen batterij")), ("Alleen batterij", "Batterij"))
+        self.assertEqual(c.bepaal_soort(*c.herken_gebreken("scherm en achterkant kapot"))[0], "Meerdere reparaties")
+        self.assertEqual(c.bepaal_soort(*c.herken_gebreken("camera kapot")), ("Overig gebrek", "Camera"))
+        self.assertEqual(c.bepaal_soort(*c.herken_gebreken("geen gebreken"))[0], "Geen gebreken")
+
+    def test_serienummer_rondrit(self):
+        self.assertEqual(c.van_serienummer(c.serienummer(VANDAAG)), VANDAAG)
+        self.assertEqual(c.serienummer(dt.date(2025, 1, 16)), 45673)
+
+
+class Inkoop(unittest.TestCase):
+    def test_alles_in_een_bericht_zonder_gebreken(self):
+        antw, conv, actie = gesprek("gekocht iPhone 13 Pro 128GB zwart geen gebreken 450")
+        self.assertIn("Inkoop noteren?", antw[0])
+        self.assertIn("iPhone 13 Pro 128 GB zwart", antw[0])
+        self.assertIn("€ 450,00", antw[0])
+        antw, conv, actie = gesprek("gekocht iPhone 13 Pro 128GB zwart geen gebreken 450", "ja")
+        self.assertEqual(actie["type"], "inkoop")
+        self.assertEqual(actie["serie"], "iPhone 13 Pro")
+        self.assertEqual(actie["model"], "iPhone 13 Pro 128 GB zwart")
+        self.assertEqual(actie["soort"], "Geen gebreken")
+        self.assertEqual(actie["prijs"], 450.0)
+        self.assertEqual(actie["datum"], "2026-12-21")
+        self.assertEqual(actie["onderdelen"], 0.0)
+        self.assertIsNone(conv)
+
+    def test_onderdelenprijs_uit_historie(self):
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max alleen batterij 225")
+        self.assertIn("€ 13,97", antw[0])           # laatste keer
+        self.assertIn("2x eerder", antw[0])
+        self.assertIn("€ 16,89", antw[0])           # hoogste
+        antw, conv, actie = gesprek("gekocht iphone 13 pro max alleen batterij 225", "ja", "ja")
+        self.assertEqual(actie["onderdelen"], 13.97)
+
+    def test_andere_onderdelenprijs_of_geen(self):
+        _, _, actie = gesprek("gekocht iphone 13 pro max alleen batterij 225", "12,50", "ja")
+        self.assertEqual(actie["onderdelen"], 12.5)
+        _, _, actie = gesprek("gekocht iphone 13 pro max alleen batterij 225", "geen", "ja")
+        self.assertEqual(actie["onderdelen"], 0.0)
+
+    def test_onderdelen_in_hetzelfde_bericht(self):
+        antw, _, _ = gesprek("gekocht iphone 13 pro max alleen batterij 225 onderdelen 15")
+        self.assertIn("Inkoop noteren?", antw[0])
+        self.assertIn("€ 225,00", antw[0])
+        self.assertIn("Onderdelen: € 15,00", antw[0])
+
+    def test_indicatie_van_andere_modellen(self):
+        antw, _, _ = gesprek("gekocht iphone 14 pro alleen scherm 300")   # scherm alleen bij iPhone 14 bekend
+        self.assertIn("gemiddeld", antw[0])
+        self.assertIn("€ 40,00", antw[0])
+
+    def test_vraagt_door(self):
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max")
+        self.assertIn("gebreken", antw[0])
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max", "scherm en batterij")
+        self.assertIn("inkoopprijs", antw[1])
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max", "scherm en batterij", "310")
+        self.assertIn("onderdelen", antw[2])
+        antw, conv, _ = gesprek("gekocht iphone 13 pro max", "scherm en batterij", "310", "40")
+        self.assertEqual(antw[3].splitlines()[0], "Inkoop noteren?")
+        self.assertIn("Meerdere reparaties (Batterij, scherm)", antw[3])
+
+    def test_geen_model(self):
+        antw, conv, _ = gesprek("gekocht alleen batterij 225")
+        self.assertIn("Welk model", antw[0])
+        antw, conv, _ = gesprek("gekocht alleen batterij 225", "13 pro max")
+        self.assertIn("Onderdelen", antw[1])
+
+    def test_onbekend_model_blijft_vragen(self):
+        antw, conv, _ = gesprek("gekocht alleen batterij 225", "samsung")
+        self.assertIn("ken ik niet", antw[1])
+        self.assertEqual(conv["wacht"], "serie")
+
+    def test_nee_stopt(self):
+        antw, conv, actie = gesprek("gekocht iphone 14 geen gebreken 250", "nee")
+        self.assertIsNone(conv)
+        self.assertIsNone(actie)
+
+    def test_datum_gisteren(self):
+        _, _, actie = gesprek("gisteren gekocht iphone 14 geen gebreken 250", "ja")
+        self.assertEqual(actie["datum"], "2026-12-20")
+
+    def test_onduidelijke_bedragen_vragen_door(self):
+        antw, conv, _ = gesprek("gekocht iphone 14 geen gebreken 250 of 260")
+        self.assertIn("welke is de inkoopprijs", antw[0])
+
+
+class Verkoop(unittest.TestCase):
+    def test_een_kandidaat(self):
+        antw, conv, _ = gesprek("verkocht iphone 14 voor 250")
+        self.assertIn("Verkoop noteren?", antw[0])
+        self.assertIn("Winst: € 10,00", antw[0])    # 250 - (200 + 40)
+        antw, conv, actie = gesprek("verkocht iphone 14 voor 250", "ja")
+        self.assertEqual(actie, {"type": "verkoop", "rij": 7, "datum": "2026-12-21", "prijs": 250.0})
+
+    def test_meerdere_kandidaten_kiezen(self):
+        antw, conv, _ = gesprek("verkocht iphone 14 pro voor 500")
+        self.assertIn("Welke bedoel je", antw[0])
+        self.assertIn("1.", antw[0])
+        self.assertIn("2.", antw[0])
+        antw, conv, actie = gesprek("verkocht iphone 14 pro voor 500", "2", "ja")
+        self.assertEqual(actie["rij"], 6)    # de 256 GB
+
+    def test_opslag_verkleint_keuze(self):
+        antw, conv, _ = gesprek("verkocht iphone 14 pro 128gb voor 500")
+        self.assertIn("Verkoop noteren?", antw[0])
+        self.assertIn("128 GB", antw[0])
+
+    def test_niet_op_voorraad(self):
+        antw, conv, _ = gesprek("verkocht iphone 11 voor 300")
+        self.assertIn("geen iPhone 11 op voorraad", antw[0])
+        self.assertEqual(conv["wacht"], "serie")
+
+    def test_prijs_ontbreekt(self):
+        antw, conv, actie = gesprek("verkocht iphone 14", "250", "ja")
+        self.assertIn("hoeveel", antw[0].lower())
+        self.assertEqual(actie["prijs"], 250.0)
+
+    def test_ongeldige_keuze(self):
+        antw, _, _ = gesprek("verkocht iphone 14 pro voor 500", "9")
+        self.assertIn("nummer", antw[1])
+
+
+class Kosten(unittest.TestCase):
+    def test_benzine(self):
+        antw, conv, _ = gesprek("50 euro getankt")
+        self.assertIn("Kosten noteren?", antw[0])
+        self.assertIn("Categorie: Benzine", antw[0])
+        self.assertIn("€ 50,00", antw[0])
+        _, _, actie = gesprek("50 euro getankt", "ja")
+        self.assertEqual(actie["type"], "kosten")
+        self.assertEqual(actie["categorie"], "Benzine")
+        self.assertEqual(actie["prijs"], 50.0)
+        self.assertEqual(actie["wie"], "Anna")
+
+    def test_vraagt_categorie(self):
+        antw, conv, _ = gesprek("kosten 12,50")
+        self.assertIn("Welke categorie", antw[0])
+        antw, conv, actie = gesprek("kosten 12,50", "verzending", "ja")
+        self.assertEqual(actie["categorie"], "Verzending")
+
+    def test_vraagt_bedrag(self):
+        antw, _, _ = gesprek("getankt")
+        self.assertIn("Hoeveel", antw[0])
+
+
+class Overig(unittest.TestCase):
+    def test_los_bedrag_vraagt_soort(self):
+        antw, conv, _ = gesprek("225")
+        self.assertIn("inkoop", antw[0])
+        antw, conv, _ = gesprek("iphone 14 225", "inkoop")
+        self.assertIn("gebreken", antw[1])
+
+    def test_onzin(self):
+        antw, conv, _ = gesprek("hallo hoe gaat het")
+        self.assertIn("/hulp", antw[0])
+        self.assertIsNone(conv)
+
+    def test_nieuwe_invoer_vervangt_oude(self):
+        antw, conv, _ = gesprek("gekocht iphone 14", "verkocht iphone 14 voor 250")
+        self.assertIn("laat ik vallen", antw[1])
+        self.assertEqual(conv["soort"], "verkoop")
+
+    def test_commandos(self):
+        self.assertIn("Voorbeelden", gesprek("/start")[0][0])
+        self.assertIn("Er stond niets open", gesprek("/annuleer")[0][0])
+        self.assertEqual(gesprek("/ongedaan")[2], {"type": "ongedaan"})
+        self.assertIn("iPhone 14 Pro: 2", gesprek("/voorraad")[0][0])
+
+    def test_voorraad_en_vrije_rij(self):
+        self.assertEqual([nr for nr, _ in c.voorraad(rijen())], [2, 3, 5, 6, 7])
+        self.assertEqual(c.eerste_vrije_rij(rijen()), 8)
+
+    def test_geld_opmaak(self):
+        self.assertEqual(c.eur(1234.5), "€ 1.234,50")
+        self.assertEqual(c.eur(0), "€ 0,00")
+
+    def test_toegestane_chats(self):
+        import os
+        os.environ["TOEGESTANE_CHATS"] = "123:Anna, 456:Piet"
+        self.assertEqual(c.toegestane_chats(), {"123": "Anna", "456": "Piet"})
+
+
+if __name__ == "__main__":
+    unittest.main()
