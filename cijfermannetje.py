@@ -492,6 +492,125 @@ def voorraad_tekst(rijen):
     return f"Op voorraad ({sum(tel.values())} toestellen):\n" + "\n".join(regels)
 
 
+# ----------------------------------------------------- overzichten lezen
+MAAND_AFK = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
+MENU = [("overzicht", "Cijfers: winst, voorraad, saldo"), ("maand", "Verkocht en winst per maand"),
+        ("voorraad", "Wat er op voorraad staat"), ("kosten", "Kosten: totaal en laatste regels"),
+        ("laatste", "Laatste invoer"), ("ongedaan", "Laatste invoer van mij weghalen"),
+        ("annuleer", "Stoppen waar ik mee bezig ben"), ("hulp", "Uitleg en voorbeelden")]
+
+
+def cel_rechts(grid, label, vanaf=0):
+    """Eerste gevulde cel rechts van de cel met deze tekst."""
+    for rij in grid[vanaf:]:
+        for j, x in enumerate(rij):
+            if isinstance(x, str) and x.strip() == label:
+                for y in rij[j + 1:j + 4]:
+                    if str(y).strip():
+                        return str(y).strip()
+    return None
+
+
+def cel_onder(grid, label):
+    for i, rij in enumerate(grid[:-1]):
+        for j, x in enumerate(rij):
+            if isinstance(x, str) and x.strip() == label:
+                onder = grid[i + 1]
+                if j < len(onder) and str(onder[j]).strip():
+                    return str(onder[j]).strip()
+    return None
+
+
+def overzicht_tekst(grid):
+    g = lambda label: cel_rechts(grid, label, vanaf=7)      # onder de kop-tegels met dezelfde namen
+    regels = []
+    verk, omzet, winst = g("Aantal verkocht"), g("Omzet"), g("Gerealiseerde winst")
+    if verk or winst:
+        regels += ["📊 Verkocht", f"• {verk or '?'} toestellen, omzet {omzet or '?'}",
+                   f"• Winst {winst or '?'} (gemiddeld {g('Gemiddelde winst per toestel') or '?'} per toestel, "
+                   f"marge {g('Gemiddelde marge') or '?'})"]
+        rend = cel_onder(grid, "Rendement op inkoop")
+        if rend:
+            regels.append(f"• Rendement op inkoop {rend}")
+    voorraad_n = g("Aantal op voorraad")
+    if voorraad_n:
+        regels += ["", "📦 Voorraad", f"• {voorraad_n} toestellen, {g('Geïnvesteerd in voorraad') or '?'} geïnvesteerd"]
+        lang = g("Langer dan 90 dagen")
+        if lang:
+            regels.append(f"• {lang} al langer dan 90 dagen ({g('Waarde daarvan') or '?'})")
+    na = g("Winst na overige kosten")
+    kas = g("Kasresultaat (na voorraadinkoop)")
+    if na or kas:
+        regels += ["", "💰 Resultaat"]
+        if na:
+            regels.append(f"• Winst na overige kosten {na}")
+        if kas:
+            regels.append(f"• Kasresultaat (na voorraadinkoop) {kas}")
+    credits = []
+    for rij in grid:
+        for j, x in enumerate(rij):
+            if isinstance(x, str) and x.startswith("Crediet ") and len(x.strip()) > 9:
+                waarde = next((str(y).strip() for y in rij[j + 1:j + 3] if str(y).strip()), None)
+                if waarde:
+                    credits.append(f"• {x.strip()}: {waarde}")
+    if credits:
+        regels += ["", "🤝 Saldo"] + credits
+    return "\n".join(regels) if regels else "Ik kan het blad Overzicht niet lezen."
+
+
+def maand_tekst(grid, vandaag):
+    regels = []
+    for d in (vandaag, (vandaag.replace(day=1) - dt.timedelta(days=1))):
+        label = f"{MAAND_AFK[d.month - 1]} {d.year}"
+        for rij in grid:
+            if len(rij) > 9 and str(rij[7]).strip() == label:
+                n, w = str(rij[8]).strip(), str(rij[9]).strip()
+                regels.append(f"• {label}: " + ("nog niets verkocht" if n in ("", "-") else f"{n} verkocht, winst {w}"))
+                break
+    return ("📅 Per maand\n" + "\n".join(regels)) if regels else "Ik vind deze maand niet op het blad Overzicht."
+
+
+def kosten_tekst(rijen, vandaag):
+    """rijen = inhoud van het blad Kosten, inclusief kopregel."""
+    regels = []
+    for r in rijen[1:]:
+        bedrag = getal(r[4]) if len(r) > 4 else None
+        if bedrag is None:
+            continue
+        d = van_serienummer(r[0]) if getal(r[0]) is not None else None
+        regels.append((d, str(r[1]) if len(r) > 1 else "", str(r[2]) if len(r) > 2 else "",
+                       str(r[3]) if len(r) > 3 else "", bedrag))
+    if not regels:
+        return "Er staan nog geen kosten in de sheet."
+    totaal = sum(x[4] for x in regels)
+    deze_maand = sum(x[4] for x in regels if x[0] and (x[0].year, x[0].month) == (vandaag.year, vandaag.month))
+    per_wie = {}
+    for x in regels:
+        per_wie[x[1] or "?"] = per_wie.get(x[1] or "?", 0) + x[4]
+    uit = [f"💸 Kosten: totaal {eur(totaal)}, deze maand {eur(deze_maand)}"]
+    uit += [f"• {w}: {eur(b)}" for w, b in sorted(per_wie.items())]
+    uit += ["", "Laatste regels:"]
+    for d, wie, omsch, cat, bedrag in regels[-5:][::-1]:
+        uit.append(f"• {d.strftime('%d-%m') if d else '?'} · {cat or omsch} · {eur(bedrag)}" + (f" · {wie}" if wie else ""))
+    return "\n".join(uit)
+
+
+def laatste_tekst(rijen):
+    gevuld = [(i, r) for i, r in enumerate(rijen[1:], start=2) if not is_leeg(rij_waarde(r, "C"))]
+    if not gevuld:
+        return "Er staat nog niets in de sheet."
+    uit = ["🕘 Laatste invoer"]
+    for nr, r in gevuld[-5:][::-1]:
+        ink, verk = getal(rij_waarde(r, "G")), getal(rij_waarde(r, "J"))
+        d = rij_waarde(r, "A")
+        datum = van_serienummer(d).strftime("%d-%m") if getal(d) is not None else "?"
+        wie = rij_waarde(r, "Q")
+        status = f"verkocht voor {eur(verk)}" if verk is not None else "op voorraad"
+        uit.append(f"• {datum} · {str(rij_waarde(r, 'C')).strip()} · inkoop {eur(ink) if ink is not None else '?'} · {status}"
+                   + (f" · {wie}" if not is_leeg(wie) else ""))
+    return "\n".join(uit)
+
+
 HULP = (
     "Ik noteer inkoop, verkoop en kosten in de sheet. Voorbeelden:\n"
     "• gekocht iPhone 13 Pro Max 128GB alleen batterij 225\n"
@@ -499,9 +618,15 @@ HULP = (
     "• 50 euro getankt\n"
     "Je mag een datum noemen (gisteren, 15-12, 15 december). Ontbreekt er iets, dan vraag ik het.\n"
     "Ik schrijf pas na jouw 'ja'.\n\n"
-    "Opdrachten: /voorraad toont wat er op voorraad staat, /ongedaan haalt je laatste invoer weg, "
-    "/annuleer stopt waar je mee bezig bent."
+    "Cijfers bekijken:\n"
+    "• /overzicht: winst, voorraad en saldo\n"
+    "• /maand: verkocht en winst per maand\n"
+    "• /voorraad: wat er op voorraad staat\n"
+    "• /kosten: totaal en laatste kostenregels\n"
+    "• /laatste: de laatste invoer\n\n"
+    "Verder: /ongedaan haalt je laatste invoer weg, /annuleer stopt waar je mee bezig bent."
 )
+INFO_OPDRACHTEN = {"/overzicht": "overzicht", "/maand": "maand", "/kosten": "kosten", "/laatste": "laatste"}
 
 
 # ---------------------------------------------------------------- gesprek
@@ -716,9 +841,14 @@ def verwerk(tekst, conv, ctx):
             return ("Gestopt, niets genoteerd." if conv else "Er stond niets open."), None, None
         if cmd == "/voorraad":
             return voorraad_tekst(ctx["rijen"]), conv, None
+        if cmd in INFO_OPDRACHTEN:
+            return None, conv, {"type": "info", "wat": INFO_OPDRACHTEN[cmd]}
         if cmd == "/ongedaan":
             return None, conv, {"type": "ongedaan"}
         return "Die opdracht ken ik niet. Typ /hulp.", conv, None
+    if not conv and low in ("overzicht", "voorraad", "status"):      # ook zonder schuine streep
+        return ((voorraad_tekst(ctx["rijen"]), None, None) if low == "voorraad"
+                else (None, None, {"type": "info", "wat": "overzicht"}))
     intent = herken_intent(low)
     if conv and conv.get("wacht") == "intent":
         return antwoord_op(conv, tekst, ctx)
@@ -834,6 +964,16 @@ class Sheet:
                   value_input_option="USER_ENTERED")
         return (f"✅ Kosten genoteerd: {actie['categorie']} {eur(actie['prijs'])}.",
                 {"type": "kosten", "rij": r, "bedrag": actie["prijs"]})
+
+    def info(self, wat, vandaag):
+        """Leest een overzicht uit de sheet en geeft de tekst voor Telegram."""
+        if wat in ("overzicht", "maand"):
+            grid = self.sh.worksheet("Overzicht").get("A1:L40", value_render_option="FORMATTED_VALUE")
+            return overzicht_tekst(grid) if wat == "overzicht" else maand_tekst(grid, vandaag)
+        if wat == "kosten":
+            rijen = self.sh.worksheet(BLAD_KOSTEN).get("A1:E2000", value_render_option="UNFORMATTED_VALUE")
+            return kosten_tekst(rijen, vandaag)
+        return laatste_tekst(self.rijen())
 
     def maak_ongedaan(self, laatste):
         if not laatste:
@@ -968,6 +1108,8 @@ def verwerk_updates(updates, sheet, status, series, toegestaan):
             if actie and actie["type"] == "ongedaan":
                 antw = sheet.maak_ongedaan(status["laatste"].pop(chat, None))
                 rijen = sheet.rijen()
+            elif actie and actie["type"] == "info":
+                antw = sheet.info(actie["wat"], ctx["vandaag"])
             elif actie:
                 antw, laatste = sheet.schrijf(actie)
                 status["laatste"][chat] = laatste
@@ -1044,8 +1186,16 @@ def proef(berichten, gebruik_llm=False):
         print(f"\n> {tekst}")
         if antw:
             print(antw)
-        if actie:
+        if actie and actie["type"] == "info":
+            print(sheet.info(actie["wat"], ctx["vandaag"]))
+        elif actie:
             print("[zou schrijven:]", json.dumps(actie, ensure_ascii=False))
+
+
+def menu_instellen():
+    """Zet de opdrachtenlijst die Telegram toont bij het typen van een schuine streep."""
+    telegram("setMyCommands", commands=[{"command": c, "description": d} for c, d in MENU])
+    return f"Menu met {len(MENU)} opdrachten ingesteld"
 
 
 def chatnummers():
@@ -1064,11 +1214,14 @@ def main():
     ap.add_argument("--met-llm", action="store_true", help="bij --proef: ook het LLM-vangnet gebruiken")
     ap.add_argument("--eenmalig", action="store_true", help="niet blijven luisteren na een bericht")
     ap.add_argument("--instellen", action="store_true")
+    ap.add_argument("--menu", action="store_true", help="zet het opdrachtenmenu in Telegram")
     ap.add_argument("--chatnummers", action="store_true")
     a = ap.parse_args()
     try:
         if a.instellen:
             print("\n".join(Sheet().instellen()))
+        elif a.menu:
+            print(menu_instellen())
         elif a.chatnummers:
             chatnummers()
         elif a.proef:

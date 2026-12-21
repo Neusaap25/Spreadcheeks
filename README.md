@@ -9,7 +9,11 @@ Telegram-bot die inkoop, verkoop en kosten in een Google Sheet zet.
 | `gekocht iPhone 13 Pro Max 128GB alleen batterij 225` | nieuwe rij op het blad Telefoons; de bot stelt de onderdelenprijs voor uit eerdere rijen |
 | `verkocht iPhone 14 voor 250` | zoekt het toestel op voorraad, vult verkoopdatum en -prijs in; bij meerdere treffers vraagt hij welke |
 | `50 euro getankt` | nieuwe regel op het blad Kosten (categorie Benzine) |
+| `/overzicht` | winst, voorraad en saldo, rechtstreeks uit het blad Overzicht |
+| `/maand` | verkocht en winst deze en vorige maand |
 | `/voorraad` | wat er nu op voorraad staat |
+| `/kosten` | totaal, deze maand, per persoon en de laatste regels van het blad Kosten |
+| `/laatste` | de laatste vijf toestellen in de sheet |
 | `/ongedaan` | haalt de laatste invoer van jou weg |
 | `/annuleer` | stopt waar je mee bezig bent |
 
@@ -66,3 +70,7 @@ python -m unittest discover -s tests          # tests
 - Na een bericht blijft de run nog 3 minuten luisteren (maximaal 8 minuten per run). Vervolgvragen van een gesprek krijgen daardoor direct antwoord. Bij stilte stopt de run vanzelf.
 - Twee runs tegelijk kunnen niet: de workflow zet ze in een wachtrij, zodat een bericht nooit dubbel wordt verwerkt.
 - `python cijfermannetje.py --eenmalig` luistert niet door (handig bij testen).
+
+## Menu in Telegram
+
+`python cijfermannetje.py --menu` zet de opdrachtenlijst die Telegram toont bij het typen van een schuine streep (eenmalig; blijft bewaard).

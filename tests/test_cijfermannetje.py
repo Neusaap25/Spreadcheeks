@@ -329,6 +329,80 @@ class Vangnet(unittest.TestCase):
         self.assertIsNone(c.llm_lees("tekst", ctx()))
 
 
+GRID = [
+    [], ["", "Telefoons — overzicht"], ["", "Alles rekent automatisch mee"], [],
+    ["", "Gerealiseerde winst", "", "", "Rendement op inkoop", "", "", "Op voorraad"],
+    ["", "€ 8.822", "", "", "41%", "", "", "26"], [],
+    ["", "Verkoop", "", "", "Voorraad", "", "", "Maand", "Verkocht", "Winst"],
+    ["", "Aantal verkocht", "102", "", "Aantal op voorraad", "26", "", "jul 2025", "-", "-"],
+    ["", "Omzet", "€ 30.432", "", "Geïnvesteerd in voorraad", "€ 4.292", "", "aug 2025", "9", "€ 852"],
+    ["", "Kosten verkochte toestellen", "€ 21.610", "", "Langer dan 90 dagen", "11", "", "sep 2025", "24", "€ 1.832"],
+    ["", "Gerealiseerde winst", "€ 8.822", "", "Waarde daarvan", "€ 1.237", "", "nov 2026", "2", "€ 348"],
+    ["", "Gemiddelde winst per toestel", "€ 86", "", "", "", "", "dec 2026", "6", "€ 467"],
+    ["", "Gemiddelde marge", "29%", "", "", "", "", "okt 2026", "-", "-"],
+    ["", "Gem. dagen tot verkoop", "150"], [],
+    ["", "Resultaat", "", "", "Crediet"],
+    ["", "Gerealiseerde winst", "€ 8.822", "", "Crediet Piet", "€ 1.385,00"],
+    ["", "Overige kosten (fotoshoot)", "€ 100", "", "Crediet Anna", "-€ 280,00"],
+    ["", "Winst na overige kosten", "€ 8.722"],
+    ["", "Kasresultaat (na voorraadinkoop)", "€ 4.430"],
+]
+
+
+class Overzichten(unittest.TestCase):
+    def test_overzicht(self):
+        t = c.overzicht_tekst(GRID)
+        self.assertIn("102 toestellen, omzet € 30.432", t)
+        self.assertIn("Winst € 8.822 (gemiddeld € 86 per toestel, marge 29%)", t)
+        self.assertIn("Rendement op inkoop 41%", t)
+        self.assertIn("26 toestellen, € 4.292 geïnvesteerd", t)
+        self.assertIn("11 al langer dan 90 dagen (€ 1.237)", t)
+        self.assertIn("Winst na overige kosten € 8.722", t)
+        self.assertIn("Kasresultaat (na voorraadinkoop) € 4.430", t)
+        self.assertIn("Crediet Piet: € 1.385,00", t)
+        self.assertIn("Crediet Anna: -€ 280,00", t)
+        self.assertNotIn("Crediet:", t)           # de kopregel zelf telt niet als saldo
+
+    def test_ontbrekende_labels_geven_geen_foutmelding(self):
+        self.assertIn("kan het blad Overzicht niet lezen", c.overzicht_tekst([[""], ["iets anders"]]))
+
+    def test_maand(self):
+        t = c.maand_tekst(GRID, VANDAAG)
+        self.assertIn("dec 2026: 6 verkocht, winst € 467", t)
+        self.assertIn("nov 2026: 2 verkocht, winst € 348", t)
+        t = c.maand_tekst(GRID, dt.date(2026, 10, 3))
+        self.assertIn("okt 2026: nog niets verkocht", t)
+
+    def test_kosten(self):
+        rijen_ = [["Datum", "Wie", "Omschrijving", "Categorie", "Bedrag"],
+                  [c.serienummer(dt.date(2026, 11, 3)), "Anna", "Verzenden", "Verzending", 7.5],
+                  [c.serienummer(dt.date(2026, 12, 20)), "Piet", "Getankt", "Benzine", 50]]
+        t = c.kosten_tekst(rijen_, VANDAAG)
+        self.assertIn("totaal € 57,50, deze maand € 50,00", t)
+        self.assertIn("• Piet: € 50,00", t)
+        self.assertIn("20-12 · Benzine · € 50,00 · Piet", t)
+        self.assertIn("nog geen kosten", c.kosten_tekst(rijen_[:1], VANDAAG))
+
+    def test_laatste(self):
+        t = c.laatste_tekst(rijen())
+        self.assertIn("IPhone 14 · inkoop € 200,00 · op voorraad", t)
+        self.assertIn("verkocht voor € 480,00", t)
+        self.assertEqual(t.splitlines()[1].split(" · ")[1], "IPhone 14")      # nieuwste bovenaan
+
+    def test_opdrachten_geven_info_actie(self):
+        for cmd, wat in (("/overzicht", "overzicht"), ("/maand", "maand"), ("/kosten", "kosten"), ("/laatste", "laatste"),
+                         ("overzicht", "overzicht")):
+            self.assertEqual(gesprek(cmd)[2], {"type": "info", "wat": wat}, cmd)
+
+    def test_kosten_opdracht_is_geen_nieuwe_kostenpost(self):
+        self.assertIsNone(gesprek("/kosten")[1])           # geen openstaand gesprek
+
+    def test_menu_en_hulp(self):
+        self.assertTrue(all(c_ == c_.lower() and len(d) <= 256 for c_, d in c.MENU))
+        for opdracht in ("overzicht", "maand", "voorraad", "kosten", "laatste"):
+            self.assertIn("/" + opdracht, c.HULP)
+
+
 class Luisteren(unittest.TestCase):
     """De luisterlus van draai(): blijft na een bericht luisteren en stopt bij stilte, nooit eindeloos."""
 
