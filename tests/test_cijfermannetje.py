@@ -890,6 +890,45 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertIn("Kijk in de sheet of het er staat", self.verstuurd[-1])
         self.assertEqual(self.bewaard()["bezig"], {})
 
+    def test_haperende_verbinding_wordt_opnieuw_geprobeerd(self):
+        import urllib.request
+        echt, pogingen = urllib.request.urlopen, []
+
+        class Antwoord:
+            def __enter__(self):
+                return __import__("io").StringIO('{"ok": true, "result": 7}')
+
+            def __exit__(self, *a):
+                return False
+
+        def nep(req, timeout=None):
+            pogingen.append(1)
+            if len(pogingen) < 3:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return Antwoord()
+        urllib.request.urlopen = nep
+        c.os.environ["TELEGRAM_BOT_TOKEN"] = "test"
+        try:
+            self.assertEqual(c.telegram("sendMessage", chat_id=1, text="x"), 7)
+            self.assertEqual(len(pogingen), 3)
+            pogingen.clear()
+            urllib.request.urlopen = lambda req, timeout=None: (_ for _ in ()).throw(ConnectionResetError(104, "x"))
+            with self.assertRaises(c.BotFout):
+                c.telegram("sendMessage", chat_id=1, text="x")
+        finally:
+            urllib.request.urlopen = echt
+            c.os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+
+    def test_mislukt_antwoord_laat_het_gesprek_open(self):
+        def kapot(chat, tekst):
+            raise c.BotFout("Telegram onbereikbaar")
+        c.stuur = kapot
+        self.stuur_in("gekocht iphone 13 zwart")
+        self.assertEqual(self.bewaard()["gesprekken"]["1"]["wacht"], "opslag")     # niets kwijt
+        c.stuur = lambda chat, tekst: self.verstuurd.append(tekst)
+        self.stuur_in("128")
+        self.assertIn("Welke gebreken", self.verstuurd[-1])
+
     def test_weghalen_via_gesprek(self):
         self.stuur_in("gekocht iphone 13 zwart 128gb geen gebreken 300", "ja", "verwijder de iphone 11 van vorige week")
         self.assertEqual(self.aantal_inkopen(), 1)                          # nog niets weg

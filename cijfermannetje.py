@@ -1247,16 +1247,24 @@ class Sheet:
 def telegram(methode, **velden):
     url = f"https://api.telegram.org/bot{geheim('TELEGRAM_BOT_TOKEN')}/{methode}"
     req = urllib.request.Request(url, data=json.dumps(velden).encode(), headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=40) as r:
-            antw = json.load(r)
-    except urllib.error.HTTPError as e:
+    for poging in (1, 2, 3):
         try:
-            antw = json.load(e)
-        except Exception:
-            antw = {"ok": False, "description": f"HTTP {e.code}"}
-    except urllib.error.URLError as e:
-        raise BotFout(f"Telegram onbereikbaar bij {methode}: {e.reason}")
+            with urllib.request.urlopen(req, timeout=40) as r:
+                antw = json.load(r)
+            break
+        except urllib.error.HTTPError as e:
+            try:
+                antw = json.load(e)
+            except Exception:
+                antw = {"ok": False, "description": f"HTTP {e.code}"}
+            break
+        except OSError as e:
+            # Verbinding verbroken of time-out ('connection reset by peer'): komt af en toe voor en gaat
+            # bijna altijd goed bij een tweede poging. Pas na drie keer geven we het op.
+            if poging == 3:
+                raise BotFout(f"Telegram onbereikbaar bij {methode}: {getattr(e, 'reason', e)}")
+            print(f"Telegram hapert bij {methode} (poging {poging}):", type(e).__name__)
+            time.sleep(2 * poging)
     if not antw.get("ok"):
         raise BotFout(f"Telegram weigert {methode}: {antw.get('description')}")
     return antw["result"]
@@ -1377,7 +1385,9 @@ def verwerk_updates(updates, sheet, status, series, toegestaan):
                 rijen = None
                 continue
             if antw:
-                stuur(chat, antw)
+                # Lukt het antwoord niet, dan blijft het gesprek gewoon open staan: de gebruiker kan
+                # zijn bericht herhalen of verder antwoorden, er gaat geen invoer verloren.
+                stuur_veilig(chat, antw)
         except BotFout as e:
             print("Fout:", e)
             status["gesprekken"].pop(chat, None)
