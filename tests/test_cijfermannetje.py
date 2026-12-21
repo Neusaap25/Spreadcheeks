@@ -36,6 +36,10 @@ def ctx(**extra):
     return d
 
 
+LAATSTE = {"type": "inkoop", "rij": 7, "model": "IPhone 14",
+           "vinger": [float(c.serienummer(dt.date(2026, 6, 5))), "IPhone 14", "Alleen scherm", 200.0]}
+
+
 def gesprek(*berichten, cx=None):
     cx = cx or ctx()
     conv, antwoorden, actie = None, [], None
@@ -167,7 +171,8 @@ class Verkoop(unittest.TestCase):
         self.assertIn("Verkoop noteren?", antw[0])
         self.assertIn("Winst: € 10,00", antw[0])    # 250 - (200 + 40)
         antw, conv, actie = gesprek("verkocht iphone 14 voor 250", "ja")
-        self.assertEqual(actie, {"type": "verkoop", "rij": 7, "datum": "2026-12-21", "prijs": 250.0})
+        self.assertEqual(actie, {"type": "verkoop", "rij": 7, "datum": "2026-12-21", "prijs": 250.0,
+                                 "vinger": LAATSTE["vinger"]})        # het toestel zelf, niet alleen het rijnummer
 
     def test_meerdere_kandidaten_kiezen(self):
         antw, conv, _ = gesprek("verkocht iphone 14 pro voor 500")
@@ -251,12 +256,13 @@ class Overig(unittest.TestCase):
         self.assertIn("laat ik vallen", antw[1])
         self.assertEqual(conv["soort"], "verkoop")
 
-    def test_verwijderen_wordt_ongedaan_en_sluit_open_vraag(self):
+    def test_verwijderen_tijdens_open_vraag_stopt_alleen_die_invoer(self):
         for zin in ("haal het laatste toestel eruit de 14 pro 200 euro met batterij", "verwijder de laatste",
                     "kun je dat weghalen", "haal die er maar weer uit weg", "ongedaan maken"):
-            _, conv, actie = gesprek("gekocht iphone 14", zin)       # er stond al een vraag open
-            self.assertEqual(actie, {"type": "ongedaan"}, zin)
+            antw, conv, actie = gesprek("gekocht iphone 14", zin, cx=ctx(laatste=LAATSTE))
+            self.assertIsNone(actie, zin)                 # er wordt niets uit de sheet gehaald
             self.assertIsNone(conv, zin)                  # de openstaande vraag vervalt
+            self.assertIn("niets genoteerd", antw[1], zin)
 
     def test_opgehaald_blijft_een_inkoop(self):
         antw, conv, actie = gesprek("opgehaald iphone 14 geen gebreken 250")
@@ -265,7 +271,6 @@ class Overig(unittest.TestCase):
     def test_commandos(self):
         self.assertIn("Voorbeelden", gesprek("/start")[0][0])
         self.assertIn("Er stond niets open", gesprek("/annuleer")[0][0])
-        self.assertEqual(gesprek("/ongedaan")[2], {"type": "ongedaan"})
         self.assertIn("iPhone 14 Pro: 2", gesprek("/voorraad")[0][0])
 
     def test_voorraad_en_vrije_rij(self):
@@ -476,6 +481,366 @@ class Luisteren(unittest.TestCase):
         aanroepen = self.opzet(lambda n: [{"update_id": 1}])
         c.draai(blijf=False)
         self.assertEqual(aanroepen, [0])
+
+
+class Weghalen(unittest.TestCase):
+    """Verwijderen gebeurt nooit direct: eerst zien wat er weg gaat, dan 'ja'."""
+
+    def test_gewone_taal_vraagt_eerst_bevestiging(self):
+        for zin in ("verwijder de iphone 13 van vorige week", "haal het laatste toestel eruit", "ongedaan maken",
+                    "/ongedaan"):
+            antw, conv, actie = gesprek(zin, cx=ctx(laatste=LAATSTE))
+            self.assertIsNone(actie, zin)
+            self.assertEqual(conv["wacht"], "bevestig_weg", zin)
+            self.assertIn("de inkoop van IPhone 14 voor € 200,00 (rij 7)", antw[0], zin)   # wat er echt weg zou gaan
+
+    def test_ja_haalt_weg_en_nee_niet(self):
+        _, conv, actie = gesprek("verwijder de laatste", "ja", cx=ctx(laatste=LAATSTE))
+        self.assertEqual(actie, {"type": "ongedaan"})
+        self.assertIsNone(conv)
+        antw, conv, actie = gesprek("verwijder de laatste", "nee", cx=ctx(laatste=LAATSTE))
+        self.assertIsNone(actie)
+        self.assertIn("niets weggehaald", antw[1])
+        antw, conv, actie = gesprek("verwijder de laatste", "misschien", cx=ctx(laatste=LAATSTE))
+        self.assertIsNone(actie)
+        self.assertEqual(conv["wacht"], "bevestig_weg")
+
+    def test_zonder_laatste_invoer_gebeurt_er_niets(self):
+        for zin in ("verwijder de iphone 13 van vorige week", "/ongedaan"):
+            antw, conv, actie = gesprek(zin)
+            self.assertIsNone(actie, zin)
+            self.assertIsNone(conv, zin)
+            self.assertIn("alleen je laatste invoer", antw[0], zin)
+
+    def test_haal_en_weg_ver_uit_elkaar_is_geen_verwijderen(self):
+        for zin in ("ik haal hem morgen op, hij is weg voor 300", "die 14 is weg voor 250",
+                    "haal morgen de iphone 13 op bij de klant want anders is hij weg"):
+            antw, conv, actie = gesprek(zin, cx=ctx(laatste=LAATSTE))
+            self.assertIsNone(actie, zin)
+            self.assertNotEqual((conv or {}).get("wacht"), "bevestig_weg", zin)
+
+
+# ------------------------------------------------------------------ nep-sheet
+def kop_telefoons():
+    return ["Inkoopdatum", "Verkoopdatum", "Telefoonmodel", "Serie", "Soort", "Gebreken/opmerkingen", "Inkoopprijs",
+            "Onderdelen", "Totale kosten", "Verkoopprijs", "Winst", "Marge", "Rendement", "Dagen", "Status",
+            "Boekdatum", "Wie"]
+
+
+class NepBlad:
+    """Een blad in het geheugen met de paar aanroepen die de bot gebruikt."""
+
+    def __init__(self, rijen=None):
+        self.r = [list(x) for x in (rijen or [])]
+        self.schrijfacties = 0
+
+    @staticmethod
+    def _bereik(tekst):
+        m = __import__("re").fullmatch(r"([A-Z])(\d+)(?::([A-Z])(\d+))?", tekst)
+        k1, r1 = ord(m.group(1)) - 65, int(m.group(2))
+        return r1, k1, (ord(m.group(3)) - 65 if m.group(3) else k1)
+
+    def _zet(self, bereik, waarden):
+        r1, k1, k2 = self._bereik(bereik)
+        while len(self.r) < r1:
+            self.r.append([])
+        rij = self.r[r1 - 1]
+        rij.extend([""] * (k2 + 1 - len(rij)))
+        for i, w in enumerate(waarden):
+            rij[k1 + i] = w
+
+    def get(self, bereik=None, value_render_option=None):
+        uit = []
+        for rij in self.r:
+            rij = list(rij)
+            while rij and rij[-1] == "":
+                rij.pop()                                  # de echte API laat lege cellen achteraan weg
+            uit.append(rij)
+        while uit and not uit[-1]:
+            uit.pop()
+        return uit
+
+    def acell(self, cel):
+        r1, k1, _ = self._bereik(cel)
+        rij = self.r[r1 - 1] if r1 <= len(self.r) else []
+        return type("Cel", (), {"value": rij[k1] if k1 < len(rij) else None})()
+
+    def batch_update(self, data, value_input_option=None):
+        self.schrijfacties += 1
+        for d in data:
+            self._zet(d["range"], d["values"][0])
+
+    def update(self, range_name, values, value_input_option=None):
+        self.schrijfacties += 1
+        self._zet(range_name, values[0])
+
+    def batch_clear(self, bereiken):
+        self.schrijfacties += 1
+        for b in bereiken:
+            r1, k1, k2 = self._bereik(b)
+            self._zet(b, [""] * (k2 - k1 + 1))
+
+
+def nep_sheet(tel=None, kosten=None):
+    bladen = {c.BLAD_TEL: NepBlad(tel if tel is not None else [kop_telefoons()] + rijen()[1:]),
+              c.BLAD_KOSTEN: NepBlad(kosten if kosten is not None else
+                                     [["Datum", "Wie", "Omschrijving", "Categorie", "Bedrag", "", "Totaal kosten"]]),
+              c.BLAD_STATUS: NepBlad([["Technisch blad"], [""]])}
+    s = c.Sheet.__new__(c.Sheet)
+    s.sh = type("Boek", (), {"worksheet": lambda self, naam: bladen[naam]})()
+    s.bladen = bladen
+    return s
+
+
+def verkoop_actie(sheet, rijnr, prijs=500):
+    r = sheet.rijen()[rijnr - 1]
+    return {"type": "verkoop", "rij": rijnr, "vinger": c.vinger_van(r), "datum": "2026-12-21", "prijs": prijs}
+
+
+INKOOP = {"type": "inkoop", "datum": "2026-12-21", "model": "iPhone 13", "serie": "iPhone 13", "soort": "Geen gebreken",
+          "gebrek": "", "prijs": 300.0, "onderdelen": 0.0, "wie": "Anna"}
+KOSTEN = {"type": "kosten", "datum": "2026-12-21", "wie": "Anna", "omschrijving": "Getankt", "categorie": "Benzine",
+          "prijs": 50.0}
+
+
+class ToestelTerugvinden(unittest.TestCase):
+    """Een verkoop of 'ongedaan' komt bij het juiste toestel terecht, ook als de rijen verschoven zijn."""
+
+    def test_verkoop_volgt_het_toestel_na_ingevoegde_rij(self):
+        s = nep_sheet()
+        actie = verkoop_actie(s, 5)                         # IPhone 14 pro 128 GB, inkoop 410
+        blad = s.bladen[c.BLAD_TEL]
+        blad.r.insert(1, rij(dt.date(2025, 12, 1), "IPhone 11", "iPhone 11", "Geen gebreken", "", 100))
+        tekst, laatste = s.schrijf(actie)
+        self.assertEqual(laatste["rij"], 6)
+        self.assertEqual(blad.r[5][9], 500)                 # verkoopprijs bij het bedoelde toestel
+        self.assertEqual(blad.r[5][2], "IPhone 14 pro 128 GB")
+        self.assertEqual(blad.r[4][9], 480)                 # de rij die nu op 5 staat is niet aangeraakt
+        self.assertIn("IPhone 14 pro 128 GB", tekst)
+
+    def test_verkoop_weigert_als_toestel_weg_of_gewijzigd_is(self):
+        for wijzig in (lambda b: b.r[4].__setitem__(9, 450),        # intussen verkocht
+                       lambda b: b.r[4].__setitem__(6, 395),        # inkoopprijs aangepast
+                       lambda b: b.r.pop(4)):                       # rij verwijderd
+            s = nep_sheet()
+            actie = verkoop_actie(s, 5)
+            blad = s.bladen[c.BLAD_TEL]
+            wijzig(blad)
+            voor = [list(x) for x in blad.r]
+            with self.assertRaises(c.BotFout):
+                s.schrijf(actie)
+            self.assertEqual(blad.r, voor)                  # niets aangepast
+
+    def test_verkoop_weigert_bij_twee_gelijke_toestellen_die_verschoven_zijn(self):
+        s = nep_sheet()
+        blad = s.bladen[c.BLAD_TEL]
+        blad.r.append(list(blad.r[4]))                      # tweeling van rij 5
+        actie = verkoop_actie(s, 5)
+        blad.r.insert(1, rij(dt.date(2025, 12, 1), "IPhone 11", "iPhone 11", "Geen gebreken", "", 100))
+        blad.r[5], blad.r[6] = blad.r[6], blad.r[5]         # op rij 5 staat nu iets anders
+        with self.assertRaises(c.BotFout):
+            s.schrijf(actie)
+
+    def test_gesprek_volgt_het_toestel_als_de_sheet_tussendoor_verandert(self):
+        cx = ctx()
+        _, conv, _ = gesprek("verkocht iphone 14", cx=cx)                  # één kandidaat: rij 7, vraagt nu de prijs
+        self.assertEqual(conv["data"]["rij"], 7)
+        cx["rijen"].insert(1, rij(dt.date(2025, 12, 1), "IPhone 11", "iPhone 11", "Geen gebreken", "", 100))
+        antw, conv, _ = c.verwerk("250", conv, cx)
+        self.assertEqual(conv["data"]["rij"], 8)
+        self.assertIn("IPhone 14 · Alleen scherm", antw)
+
+    def test_gesprek_kiest_opnieuw_als_het_toestel_intussen_verkocht_is(self):
+        cx = ctx()
+        _, conv, _ = gesprek("verkocht iphone 14", cx=cx)
+        cx["rijen"][6][9] = 240                                             # iemand anders noteerde de verkoop
+        antw, conv, actie = c.verwerk("250", conv, cx)
+        self.assertIsNone(actie)
+        self.assertIn("Ik vind geen", antw)
+
+    def test_ongedaan_volgt_de_rij_en_weigert_na_wijziging(self):
+        s = nep_sheet()
+        _, laatste = s.schrijf(dict(INKOOP))
+        blad = s.bladen[c.BLAD_TEL]
+        self.assertEqual(laatste["rij"], 8)
+        blad.r.insert(1, rij(dt.date(2025, 12, 1), "IPhone 11", "iPhone 11", "Geen gebreken", "", 100))
+        self.assertIn("rij 9", s.maak_ongedaan(laatste))
+        self.assertEqual(blad.r[8][2], "")
+        self.assertEqual(blad.r[7][2], "IPhone 14")         # de rij die nu op 8 staat is er nog
+        s = nep_sheet()
+        _, laatste = s.schrijf(dict(INKOOP))
+        s.bladen[c.BLAD_TEL].r[7][6] = 310                  # prijs met de hand aangepast
+        self.assertIn("Niets weggehaald", s.maak_ongedaan(laatste))
+        self.assertEqual(s.bladen[c.BLAD_TEL].r[7][2], "iPhone 13")
+
+    def test_ongedaan_van_verkoop_en_kosten(self):
+        s = nep_sheet()
+        _, laatste = s.schrijf(verkoop_actie(s, 5))
+        self.assertIn("teruggedraaid", s.maak_ongedaan(laatste))
+        self.assertEqual(s.bladen[c.BLAD_TEL].r[4][9], "")
+        _, laatste = s.schrijf(dict(KOSTEN))
+        self.assertEqual(laatste["rij"], 2)
+        self.assertIn("Kostenregel 2", s.maak_ongedaan(laatste))
+        self.assertIn("Niets weggehaald", s.maak_ongedaan(laatste))        # tweede keer: er is niets meer
+
+    def test_oude_invoer_zonder_vingerafdruk_blijft_werken(self):
+        s = nep_sheet()
+        self.assertIn("weggehaald", s.maak_ongedaan({"type": "inkoop", "rij": 7, "model": "IPhone 14"}))
+        s = nep_sheet()
+        self.assertIn("Niets weggehaald", s.maak_ongedaan({"type": "inkoop", "rij": 6, "model": "IPhone 14"}))
+
+    def test_kostenregel_zonder_datum_wordt_niet_overschreven(self):
+        kop = ["Datum", "Wie", "Omschrijving", "Categorie", "Bedrag"]
+        s = nep_sheet(kosten=[kop, [46000, "Anna", "Getankt", "Benzine", 40], ["", "Piet", "Doos", "Verpakking", 5]])
+        _, laatste = s.schrijf(dict(KOSTEN))
+        self.assertEqual(laatste["rij"], 4)
+        self.assertEqual(s.bladen[c.BLAD_KOSTEN].r[2][2], "Doos")
+
+
+class Kolomkoppen(unittest.TestCase):
+    """Is een blad anders ingedeeld, dan stopt de bot in plaats van in de verkeerde kolom te schrijven."""
+
+    def test_ingevoegde_kolom_houdt_lezen_en_schrijven_tegen(self):
+        s = nep_sheet()
+        blad = s.bladen[c.BLAD_TEL]
+        for r in blad.r:
+            r.insert(3, "x")                                # kolom ingevoegd voor 'Serie'
+        voor = [list(x) for x in blad.r]
+        with self.assertRaises(c.BotFout) as fout:
+            s.rijen()
+        self.assertIn("kolom D", str(fout.exception))
+        for actie in (dict(INKOOP), {"type": "verkoop", "rij": 5, "vinger": None, "datum": "2026-12-21", "prijs": 1}):
+            with self.assertRaises(c.BotFout):
+                s.schrijf(actie)
+        self.assertEqual(blad.r, voor)                      # er is niets geschreven
+        self.assertEqual(blad.schrijfacties, 0)
+
+    def test_kosten_met_andere_koppen(self):
+        s = nep_sheet(kosten=[["Datum", "Omschrijving", "Wie", "Categorie", "Bedrag"]])
+        with self.assertRaises(c.BotFout):
+            s.schrijf(dict(KOSTEN))
+        self.assertEqual(s.bladen[c.BLAD_KOSTEN].schrijfacties, 0)
+
+    def test_gewone_koppen_worden_geaccepteerd(self):
+        s = nep_sheet()
+        self.assertEqual(len(s.rijen()), 7)
+        self.assertEqual(s.schrijf(dict(INKOOP))[1]["rij"], 8)
+
+
+class Schrijfvolgorde(unittest.TestCase):
+    """Na een geslaagde schrijfactie volgt nooit 'dat lukte niet', en een 'ja' wordt nooit twee keer verwerkt."""
+
+    def setUp(self):
+        self.orig = (c.stuur, c.time)
+        self.verstuurd = []
+        c.stuur = lambda chat, tekst: self.verstuurd.append(tekst)
+        c.time = type("NepTijd", (), {"sleep": staticmethod(lambda s: None), "monotonic": staticmethod(lambda: 0.0)})
+        self.sheet = nep_sheet()
+        self.status = self.sheet.status_laden()
+        self.n = 0
+
+    def tearDown(self):
+        c.stuur, c.time = self.orig
+
+    def stuur_in(self, *teksten):
+        updates = []
+        for t in teksten:
+            self.n += 1
+            updates.append({"update_id": self.n, "message": {"chat": {"id": 1}, "text": t}})
+        return c.verwerk_updates(updates, self.sheet, self.status, SERIES, {"1": "Anna"})
+
+    def aantal_inkopen(self):
+        return sum(1 for r in self.sheet.bladen[c.BLAD_TEL].r[1:] if len(r) > 2 and r[2] == "iPhone 13")
+
+    def bewaard(self):
+        return self.sheet.status_laden()
+
+    def test_gewone_gang(self):
+        self.stuur_in("gekocht iphone 13 geen gebreken 300", "ja")
+        self.assertEqual(self.aantal_inkopen(), 1)
+        self.assertIn("✅ Inkoop genoteerd in rij 8", self.verstuurd[-1])
+        b = self.bewaard()
+        self.assertEqual(b["offset"], 3)
+        self.assertEqual(b["laatste"]["1"]["rij"], 8)
+        self.assertEqual(b["bezig"], {})
+        self.assertEqual(b["gesprekken"], {})
+
+    def test_mislukt_antwoord_na_schrijven_geeft_geen_foutmelding(self):
+        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+
+        def kapot(chat, tekst):
+            self.verstuurd.append(tekst)
+            raise c.BotFout("Telegram onbereikbaar")
+        c.stuur = kapot
+        self.verstuurd.clear()
+        self.stuur_in("ja")
+        self.assertEqual(self.aantal_inkopen(), 1)
+        self.assertFalse(any("lukte niet" in t or "ging iets mis" in t for t in self.verstuurd))
+        self.assertEqual(self.bewaard()["laatste"]["1"]["rij"], 8)        # /ongedaan kent de invoer nog
+
+    def test_omvallen_na_schrijven_geeft_geen_dubbele_rij(self):
+        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        echt, teller = self.sheet.status_bewaren, {"n": 0}
+
+        def bewaren(status):
+            teller["n"] += 1
+            if teller["n"] >= 2:                            # het vastleggen vooraf lukt, daarna valt alles om
+                raise RuntimeError("verbinding weg")
+            echt(status)
+        self.sheet.status_bewaren = bewaren
+        with self.assertRaises(RuntimeError):
+            self.stuur_in("ja")
+        self.assertEqual(self.aantal_inkopen(), 1)
+        # Volgende run: begint met wat er bewaard is. Het 'ja' is al verwerkt en het gesprek is dicht.
+        self.sheet.status_bewaren = echt
+        self.status = self.bewaard()
+        self.assertEqual(self.status["offset"], 3)
+        self.assertEqual(self.status["gesprekken"], {})
+        self.verstuurd.clear()
+        c.meld_onderbroken(self.sheet, self.status)
+        self.assertIn("onderbroken tijdens het noteren van inkoop iPhone 13", self.verstuurd[0])
+        self.assertEqual(self.bewaard()["bezig"], {})
+        self.n = 1                                          # zelfs als Telegram het 'ja' nog eens zou aanbieden
+        self.stuur_in("ja")
+        self.assertEqual(self.aantal_inkopen(), 1)
+
+    def test_lukt_vastleggen_vooraf_niet_dan_wordt_er_niets_geschreven(self):
+        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        echt = self.sheet.status_bewaren
+
+        def bewaren(status):
+            raise RuntimeError("verbinding weg")
+        self.sheet.status_bewaren = bewaren
+        with self.assertRaises(RuntimeError):
+            self.stuur_in("ja")
+        self.assertEqual(self.aantal_inkopen(), 0)
+        self.sheet.status_bewaren = echt
+        self.status = self.bewaard()                        # het 'ja' is niet verwerkt: gesprek staat nog open
+        self.assertEqual(self.status["gesprekken"]["1"]["wacht"], "bevestig")
+        self.n = 1
+        self.stuur_in("ja")
+        self.assertEqual(self.aantal_inkopen(), 1)
+
+    def test_fout_tijdens_schrijven_zegt_eerlijk_dat_het_onzeker_is(self):
+        self.stuur_in("gekocht iphone 13 geen gebreken 300")
+        blad = self.sheet.bladen[c.BLAD_TEL]
+
+        def kapot(data, value_input_option=None):
+            raise RuntimeError("time-out")
+        blad.batch_update = kapot
+        self.verstuurd.clear()
+        self.stuur_in("ja")
+        self.assertIn("Kijk in de sheet of het er staat", self.verstuurd[-1])
+        self.assertEqual(self.bewaard()["bezig"], {})
+
+    def test_weghalen_via_gesprek(self):
+        self.stuur_in("gekocht iphone 13 geen gebreken 300", "ja", "verwijder de iphone 11 van vorige week")
+        self.assertEqual(self.aantal_inkopen(), 1)                          # nog niets weg
+        self.assertIn("de inkoop van iPhone 13 voor € 300,00 (rij 8)", self.verstuurd[-1])
+        self.stuur_in("ja")
+        self.assertEqual(self.aantal_inkopen(), 0)
+        self.assertIn("Inkoop weggehaald", self.verstuurd[-1])
+        self.assertNotIn("1", self.bewaard()["laatste"])
 
 
 if __name__ == "__main__":

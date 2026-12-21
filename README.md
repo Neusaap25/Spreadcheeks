@@ -14,7 +14,7 @@ Telegram-bot die inkoop, verkoop en kosten in een Google Sheet zet.
 | `/voorraad` | wat er nu op voorraad staat |
 | `/kosten` | totaal, deze maand, per persoon en de laatste regels van het blad Kosten |
 | `/laatste` | de laatste vijf toestellen in de sheet |
-| `/ongedaan` | haalt de laatste invoer van jou weg |
+| `/ongedaan` | laat zien wat je laatste invoer was en haalt die na een "ja" weg |
 | `/annuleer` | stopt waar je mee bezig bent |
 
 Begrijpt de bot een zin niet (bijvoorbeeld 'die 13 pro is gisteren weg voor 480'), dan vraagt hij het LLM-vangnet (Gemini) om de zin te lezen.

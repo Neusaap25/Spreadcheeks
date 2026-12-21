@@ -92,6 +92,12 @@ def getal(x):
     return None
 
 
+def centen(x):
+    """Bedrag op hele centen, zodat vergelijken niet struikelt over afronding."""
+    g = getal(x)
+    return None if g is None else round(g, 2)
+
+
 # --------------------------------------------------------------- herkennen
 MAANDEN = {"januari": 1, "februari": 2, "maart": 3, "april": 4, "mei": 5, "juni": 6, "juli": 7,
            "augustus": 8, "september": 9, "oktober": 10, "november": 11, "december": 12,
@@ -122,7 +128,9 @@ CAT_WOORDEN = [
 ]
 INTENT_VERKOOP = r"\b(?:verkocht|verkoop|verkopen)\b"
 INTENT_INKOOP = r"\b(?:gekocht|kocht|inkoop|ingekocht|koop|aangeschaft|opgehaald)\b"
-INTENT_WEG = r"\b(?:verwijder\w*|wissen|weghalen|haal\w*\b.*\b(?:eruit|weg)|ongedaan\s+maken)\b"
+# 'haal ... eruit/weg' telt alleen als die woorden dicht bij elkaar staan (hooguit vijf woorden ertussen,
+# geen komma), zodat 'ik haal hem morgen op, hij is weg voor 300' er niet onder valt.
+INTENT_WEG = r"\b(?:verwijder\w*|wissen|weghalen|haal\w*\s+(?:\w+\s+){0,5}(?:eruit|weg)|ongedaan\s+maken)\b"
 INTENT_KOSTEN = (r"\b(?:getankt|tanken|tank|benzine|diesel|brandstof|kosten|uitgegeven|postnl|dhl|"
                  r"gereedschap|verpakking|verzending|verzendkosten)\b")
 JA = {"ja", "j", "yes", "y", "ok", "oke", "okay", "klopt", "prima", "goed", "👍", "jep", "jawel", "doe maar"}
@@ -429,15 +437,58 @@ def is_leeg(x):
     return x is None or (isinstance(x, str) and not x.strip())
 
 
+def op_voorraad(rij):
+    return (not is_leeg(rij_waarde(rij, "C")) and is_leeg(rij_waarde(rij, "J"))
+            and is_leeg(rij_waarde(rij, "B")))
+
+
 def voorraad(rijen):
     """[(rijnummer, rij)] van toestellen die nog niet verkocht zijn."""
-    uit = []
-    for i, rij in enumerate(rijen[1:], start=2):
-        if is_leeg(rij_waarde(rij, "C")):
-            continue
-        if is_leeg(rij_waarde(rij, "J")) and is_leeg(rij_waarde(rij, "B")):
-            uit.append((i, rij))
-    return uit
+    return [(i, rij) for i, rij in enumerate(rijen[1:], start=2) if op_voorraad(rij)]
+
+
+def vinger_van(rij):
+    """Vingerafdruk van een toestel: inkoopdatum, model, soort en inkoopprijs (wat de gebruiker ook te zien
+    krijgt bij 'klopt dit?'). Daarmee herkent de bot een toestel ook als het rijnummer verschuift
+    (sorteren, rij invoegen of verwijderen)."""
+    return [getal(rij_waarde(rij, "A")), str(rij_waarde(rij, "C")).strip(), str(rij_waarde(rij, "E")).strip(),
+            centen(rij_waarde(rij, "G"))]
+
+
+def zoek_rij(rijen, nr, past, verplaats=True):
+    """Geeft het rijnummer waar het bedoelde toestel nu staat, of None.
+    Staat het nog op rij nr, dan die. Anders alleen als er precies één rij is die past."""
+    if isinstance(nr, int) and 2 <= nr <= len(rijen) and past(rijen[nr - 1]):
+        return nr
+    if not verplaats:
+        return None
+    tref = [i for i, r in enumerate(rijen[1:], start=2) if past(r)]
+    return tref[0] if len(tref) == 1 else None
+
+
+def past_op_voorraad(vinger):
+    """Test: staat op voorraad en is het toestel met deze vingerafdruk (None = oude invoer zonder afdruk)."""
+    return lambda r: op_voorraad(r) and (vinger is None or vinger_van(r) == vinger)
+
+
+def kosten_vinger(rij):
+    r = list(rij) + [""] * 5
+    return [getal(r[0]), str(r[1]).strip(), str(r[2]).strip(), str(r[3]).strip(), centen(r[4])]
+
+
+KOPPEN_TEL = {"A": "inkoopdatum", "B": "verkoopdatum", "C": "telefoonmodel", "D": "serie", "E": "soort",
+              "F": "gebreken", "G": "inkoopprijs", "H": "onderdelen", "J": "verkoopprijs", "Q": "wie"}
+KOPPEN_KOSTEN = {"A": "datum", "B": "wie", "C": "omschrijving", "D": "categorie", "E": "bedrag"}
+
+
+def controleer_koppen(kop, verwacht, blad):
+    """Stopt met een duidelijke melding als de kolommen van een blad verschoven zijn.
+    Zonder deze controle zou de bot na het invoegen van een kolom in de verkeerde kolommen schrijven."""
+    fout = [f"kolom {k} heet '{str(rij_waarde(kop, k)).strip() or '(leeg)'}', ik verwacht '{v}'"
+            for k, v in verwacht.items() if not str(rij_waarde(kop, k)).strip().lower().startswith(v)]
+    if fout:
+        raise BotFout(f"Het blad {blad} is anders ingedeeld dan ik verwacht ({'; '.join(fout[:3])}). "
+                      "Ik lees en schrijf daar niets tot dat is hersteld.")
 
 
 def eerste_vrije_rij(rijen):
@@ -625,7 +676,7 @@ HULP = (
     "• /voorraad: wat er op voorraad staat\n"
     "• /kosten: totaal en laatste kostenregels\n"
     "• /laatste: de laatste invoer\n\n"
-    "Verder: /ongedaan (of 'verwijder het laatste') haalt je laatste invoer weg, "
+    "Verder: /ongedaan (of 'verwijder het laatste') haalt na een 'ja' je laatste invoer weg, "
     "/annuleer stopt waar je mee bezig bent."
 )
 INFO_OPDRACHTEN = {"/overzicht": "overzicht", "/maand": "maand", "/kosten": "kosten", "/laatste": "laatste"}
@@ -682,7 +733,7 @@ def maak_actie(conv, ctx):
                 "gebrek": d.get("gebrek") or "", "prijs": d["prijs"], "onderdelen": d.get("onderdelen") or 0.0,
                 "wie": ctx["wie"]}
     if s == "verkoop":
-        return {"type": "verkoop", "rij": d["rij"], "datum": datum, "prijs": d["prijs"]}
+        return {"type": "verkoop", "rij": d["rij"], "vinger": d.get("vinger"), "datum": datum, "prijs": d["prijs"]}
     return {"type": "kosten", "datum": datum, "wie": ctx["wie"], "omschrijving": d.get("omschrijving") or d["categorie"],
             "categorie": d["categorie"], "prijs": d["prijs"]}
 
@@ -731,6 +782,16 @@ def volgende(conv, ctx):
                         f"Zelfde bedrag? Antwoord ja, een ander bedrag of 'geen'."), conv, None
             return "Wat kostten de onderdelen? Antwoord met een bedrag of 'geen'.", conv, None
     elif s == "verkoop":
+        if d.get("rij"):
+            # De sheet kan sinds de keuze veranderd zijn (gesorteerd, rij ingevoegd). Zoek het toestel
+            # terug op zijn vingerafdruk; lukt dat niet eenduidig, dan kiezen we opnieuw.
+            v = d.get("vinger")
+            nr = zoek_rij(ctx["rijen"], d["rij"], past_op_voorraad(v), verplaats=v is not None)
+            if nr is None:
+                d.pop("rij", None)
+                d.pop("vinger", None)
+            else:
+                d["rij"] = nr
         if not d.get("rij"):
             kand = kandidaten_voor(conv, ctx)
             if not kand:
@@ -739,9 +800,9 @@ def volgende(conv, ctx):
                 return (f"Ik vind geen {ctx['serie_gevraagd']} op voorraad.\n" + voorraad_tekst(ctx["rijen"])
                         + "\nWelk toestel bedoel je?"), conv, None
             if len(kand) == 1:
-                d["rij"] = kand[0][0]
+                d["rij"], d["vinger"] = kand[0][0], vinger_van(kand[0][1])
             else:
-                conv["wacht"], conv["kandidaten"] = "keuze", [nr for nr, _ in kand][:9]
+                conv["wacht"], conv["kandidaten"] = "keuze", [[nr, vinger_van(r)] for nr, r in kand][:9]
                 regels = [f"{i}. {beschrijf_rij(nr, r)}" for i, (nr, r) in enumerate(kand[:9], 1)]
                 return "Welke bedoel je? Antwoord met het nummer.\n" + "\n".join(regels), conv, None
         if d.get("prijs") is None:
@@ -769,6 +830,12 @@ def antwoord_op(conv, tekst, ctx):
         if low in NEE:
             return "Goed, niets genoteerd.", None, None
         return "Antwoord ja om te noteren of nee om te stoppen.", conv, None
+    if wacht == "bevestig_weg":
+        if low in JA or low.startswith("ja "):
+            return None, None, {"type": "ongedaan"}
+        if low in NEE or low.startswith("nee"):
+            return "Goed, niets weggehaald.", None, None
+        return "Antwoord ja om weg te halen of nee om te stoppen.", conv, None
     if wacht == "intent":
         intent = herken_intent(low)
         if not intent:
@@ -813,7 +880,11 @@ def antwoord_op(conv, tekst, ctx):
         m = re.fullmatch(r"(\d+)\.?", low)
         if not m or not 1 <= int(m.group(1)) <= len(conv["kandidaten"]):
             return "Antwoord met het nummer van het toestel.", conv, None
-        d["rij"] = conv["kandidaten"][int(m.group(1)) - 1]
+        keuze = conv["kandidaten"][int(m.group(1)) - 1]
+        if isinstance(keuze, list):
+            d["rij"], d["vinger"] = keuze
+        else:                                   # gesprek van voor deze versie: alleen een rijnummer
+            d["rij"] = keuze
     elif wacht == "categorie":
         keuze = None
         if re.fullmatch(r"\d", low) and 1 <= int(low) <= len(CATEGORIEEN):
@@ -828,6 +899,40 @@ def antwoord_op(conv, tekst, ctx):
             return "Kies uit: " + ", ".join(CATEGORIEEN) + ".", conv, None
         d["categorie"] = keuze
     return volgende(conv, ctx)
+
+
+def beschrijf_laatste(laatste):
+    """Leesbare omschrijving van de laatste invoer, voor de vraag 'weghalen?'."""
+    v, r = laatste.get("vinger"), laatste.get("rij")
+    if laatste["type"] == "inkoop":
+        prijs = f" voor {eur(v[3])}" if v and v[3] is not None else ""
+        return f"de inkoop van {laatste.get('model', '?')}{prijs} (rij {r})"
+    if laatste["type"] == "verkoop":
+        wat = v[1] if v else f"het toestel in rij {r}"
+        return f"de verkoop van {wat} voor {eur(laatste['prijs'])} (rij {r})"
+    cat = f"{v[3]} " if v and v[3] else ""
+    return f"de kostenregel {cat}van {eur(laatste['bedrag'])} (rij {r})"
+
+
+def vraag_weghalen(ctx, open_gesprek=False):
+    """Nooit direct wissen: eerst laten zien wat er weg zou gaan en om bevestiging vragen."""
+    vooraf = "(Vorige invoer laat ik vallen.)\n" if open_gesprek else ""
+    laatste = ctx.get("laatste")
+    if not laatste:
+        return (vooraf + "Ik kan alleen je laatste invoer weghalen die via mij is gedaan, en die is er niet (meer). "
+                "Andere rijen pas je aan in de sheet zelf."), None, None
+    conv = nieuw_gesprek("weg")
+    conv["wacht"] = "bevestig_weg"
+    return (f"{vooraf}Ik kan alleen je laatste invoer weghalen. Dat is {beschrijf_laatste(laatste)}.\n"
+            "Weghalen? Antwoord ja of nee."), conv, None
+
+
+def actie_tekst(actie):
+    if actie["type"] == "inkoop":
+        return f"inkoop {actie['model']} voor {eur(actie['prijs'])}"
+    if actie["type"] == "verkoop":
+        return f"verkoop voor {eur(actie['prijs'])}"
+    return f"kosten {actie['categorie']} {eur(actie['prijs'])}"
 
 
 def verwerk(tekst, conv, ctx):
@@ -846,13 +951,18 @@ def verwerk(tekst, conv, ctx):
         if cmd in INFO_OPDRACHTEN:
             return None, conv, {"type": "info", "wat": INFO_OPDRACHTEN[cmd]}
         if cmd == "/ongedaan":
-            return None, conv, {"type": "ongedaan"}
+            return vraag_weghalen(ctx, open_gesprek=bool(conv))
         return "Die opdracht ken ik niet. Typ /hulp.", conv, None
     if not conv and low in ("overzicht", "voorraad", "status"):      # ook zonder schuine streep
         return ((voorraad_tekst(ctx["rijen"]), None, None) if low == "voorraad"
                 else (None, None, {"type": "info", "wat": "overzicht"}))
+    if conv and conv.get("wacht") == "bevestig_weg":
+        return antwoord_op(conv, tekst, ctx)
     if re.search(INTENT_WEG, low):                    # 'haal het laatste toestel eruit', 'verwijder' ...
-        return None, None, {"type": "ongedaan"}
+        if conv:                                      # midden in een invoer: dan bedoelt men die invoer
+            return ("Gestopt, niets genoteerd. Wil je je laatste opgeslagen invoer weghalen, stuur dan /ongedaan.",
+                    None, None)
+        return vraag_weghalen(ctx)
     intent = herken_intent(low)
     if conv and conv.get("wacht") == "intent":
         return antwoord_op(conv, tekst, ctx)
@@ -910,7 +1020,14 @@ class Sheet:
     def rijen(self):
         ws = self.sh.worksheet(BLAD_TEL)
         ruw = ws.get("A1:Q1000", value_render_option="UNFORMATTED_VALUE")
-        return [list(r) + [""] * (KOLOMMEN - len(r)) for r in ruw]
+        rijen = [list(r) + [""] * (KOLOMMEN - len(r)) for r in ruw] or [[""] * KOLOMMEN]
+        controleer_koppen(rijen[0], KOPPEN_TEL, BLAD_TEL)
+        return rijen
+
+    def kosten_rijen(self):
+        ruw = self.sh.worksheet(BLAD_KOSTEN).get("A1:E2000", value_render_option="UNFORMATTED_VALUE") or [[]]
+        controleer_koppen(ruw[0], KOPPEN_KOSTEN, BLAD_KOSTEN)
+        return ruw
 
     def lijsten(self):
         ruw = self.sh.worksheet(BLAD_LIJSTEN).get("A2:B200")
@@ -930,11 +1047,19 @@ class Sheet:
         s.setdefault("gesprekken", {})
         s.setdefault("laatste", {})
         s.setdefault("onbekend", [])
+        s.setdefault("bezig", {})
         return s
 
     def status_bewaren(self, status):
-        self.sh.worksheet(BLAD_STATUS).update(range_name="A2", values=[[json.dumps(status, ensure_ascii=False)]],
-                                              value_input_option="RAW")
+        tekst = json.dumps(status, ensure_ascii=False)
+        for poging in (1, 2, 3):                 # een haperende verbinding mag de voortgang niet kosten
+            try:
+                self.sh.worksheet(BLAD_STATUS).update(range_name="A2", values=[[tekst]], value_input_option="RAW")
+                return
+            except Exception:
+                if poging == 3:
+                    raise
+                time.sleep(2 * poging)
 
     def schrijf(self, actie):
         """Voert een actie uit. Geeft (tekst, laatste-invoer) terug."""
@@ -949,25 +1074,32 @@ class Sheet:
                                                     actie["gebrek"], actie["prijs"], ond]]},
                 {"range": f"Q{r}", "values": [[actie["wie"]]]}], value_input_option="USER_ENTERED")
             return (f"✅ Inkoop genoteerd in rij {r}: {actie['model']} voor {eur(actie['prijs'])}.",
-                    {"type": "inkoop", "rij": r, "model": actie["model"]})
+                    {"type": "inkoop", "rij": r, "model": actie["model"],
+                     "vinger": [float(serienummer(d)), actie["model"], actie["soort"], centen(actie["prijs"])]})
         if actie["type"] == "verkoop":
             ws = self.sh.worksheet(BLAD_TEL)
-            r = actie["rij"]
-            huidig = ws.get(f"A{r}:J{r}", value_render_option="UNFORMATTED_VALUE")
-            rij = (huidig[0] if huidig else []) + [""] * 10
-            if not is_leeg(rij[9]) or not is_leeg(rij[1]):
-                raise BotFout("Dat toestel staat inmiddels als verkocht in de sheet. Niets aangepast.")
+            # Vlak voor het schrijven opnieuw kijken waar het toestel nu staat: het rijnummer uit het gesprek
+            # kan verouderd zijn als de sheet intussen is gesorteerd of er een rij is ingevoegd.
+            rijen = self.rijen()
+            v = actie.get("vinger")
+            r = zoek_rij(rijen, actie["rij"], past_op_voorraad(v), verplaats=v is not None)
+            if r is None:
+                raise BotFout("Ik vind dat toestel niet meer eenduidig op voorraad in de sheet (verkocht, gewijzigd "
+                              "of verplaatst). Niets aangepast. Stuur de verkoop opnieuw.")
             ws.batch_update([{"range": f"B{r}", "values": [[serienummer(d)]]},
                              {"range": f"J{r}", "values": [[actie["prijs"]]]}], value_input_option="USER_ENTERED")
-            return (f"✅ Verkoop genoteerd in rij {r} voor {eur(actie['prijs'])}.",
-                    {"type": "verkoop", "rij": r, "prijs": actie["prijs"]})
+            return (f"✅ Verkoop genoteerd in rij {r}: {str(rij_waarde(rijen[r - 1], 'C')).strip()} "
+                    f"voor {eur(actie['prijs'])}.",
+                    {"type": "verkoop", "rij": r, "prijs": actie["prijs"], "vinger": vinger_van(rijen[r - 1])})
         ws = self.sh.worksheet(BLAD_KOSTEN)
-        r = len(ws.col_values(1)) + 1
-        ws.update(range_name=f"A{r}:E{r}", values=[[serienummer(d), actie["wie"], actie["omschrijving"],
-                                                    actie["categorie"], actie["prijs"]]],
-                  value_input_option="USER_ENTERED")
+        bestaand = self.kosten_rijen()
+        # Eerste rij na de laatste rij waar íets in staat (niet alleen kolom A: een regel zonder datum
+        # zou anders overschreven worden).
+        r = max([i for i, rij in enumerate(bestaand, start=1) if any(not is_leeg(x) for x in rij[:5])] or [1]) + 1
+        regel = [serienummer(d), actie["wie"], actie["omschrijving"], actie["categorie"], actie["prijs"]]
+        ws.update(range_name=f"A{r}:E{r}", values=[regel], value_input_option="USER_ENTERED")
         return (f"✅ Kosten genoteerd: {actie['categorie']} {eur(actie['prijs'])}.",
-                {"type": "kosten", "rij": r, "bedrag": actie["prijs"]})
+                {"type": "kosten", "rij": r, "bedrag": actie["prijs"], "vinger": kosten_vinger(regel)})
 
     def info(self, wat, vandaag):
         """Leest een overzicht uit de sheet en geeft de tekst voor Telegram."""
@@ -975,34 +1107,38 @@ class Sheet:
             grid = self.sh.worksheet("Overzicht").get("A1:L40", value_render_option="FORMATTED_VALUE")
             return overzicht_tekst(grid) if wat == "overzicht" else maand_tekst(grid, vandaag)
         if wat == "kosten":
-            rijen = self.sh.worksheet(BLAD_KOSTEN).get("A1:E2000", value_render_option="UNFORMATTED_VALUE")
-            return kosten_tekst(rijen, vandaag)
+            return kosten_tekst(self.kosten_rijen(), vandaag)
         return laatste_tekst(self.rijen())
 
     def maak_ongedaan(self, laatste):
+        """Haalt de laatste invoer weg. De rij wordt teruggezocht op inhoud, niet blind op rijnummer."""
         if not laatste:
             return "Er is niets om ongedaan te maken."
-        r = laatste["rij"]
-        if laatste["type"] == "inkoop":
-            ws = self.sh.worksheet(BLAD_TEL)
-            rij = (ws.get(f"A{r}:Q{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * KOLOMMEN
-            if rij_waarde(rij, "C") != laatste["model"] or not is_leeg(rij_waarde(rij, "J")) \
-                    or not is_leeg(rij_waarde(rij, "B")):
-                return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
-            ws.batch_clear([f"A{r}", f"C{r}:H{r}", f"Q{r}"])
+        gewijzigd = "Die invoer vind ik niet meer zoals ik hem heb genoteerd. Niets weggehaald; pas hem zelf aan in de sheet."
+        v, soort = laatste.get("vinger"), laatste["type"]
+        if soort == "inkoop":
+            # Oude invoer zonder vingerafdruk: alleen op dezelfde rij, en alleen als het model nog klopt.
+            past = (past_op_voorraad(v) if v else
+                    lambda r: op_voorraad(r) and rij_waarde(r, "C") == laatste["model"])
+            r = zoek_rij(self.rijen(), laatste["rij"], past, verplaats=v is not None)
+            if r is None:
+                return gewijzigd
+            self.sh.worksheet(BLAD_TEL).batch_clear([f"A{r}", f"C{r}:H{r}", f"Q{r}"])
             return f"Inkoop weggehaald: {laatste['model']} (rij {r})."
-        if laatste["type"] == "verkoop":
-            ws = self.sh.worksheet(BLAD_TEL)
-            rij = (ws.get(f"A{r}:J{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * KOLOMMEN
-            if getal(rij_waarde(rij, "J")) != laatste["prijs"]:
-                return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
-            ws.batch_clear([f"B{r}", f"J{r}"])
+        if soort == "verkoop":
+            prijs = centen(laatste["prijs"])
+            past = lambda r: centen(rij_waarde(r, "J")) == prijs and (v is None or vinger_van(r) == v)
+            r = zoek_rij(self.rijen(), laatste["rij"], past, verplaats=v is not None)
+            if r is None:
+                return gewijzigd
+            self.sh.worksheet(BLAD_TEL).batch_clear([f"B{r}", f"J{r}"])
             return f"Verkoop in rij {r} teruggedraaid, het toestel staat weer op voorraad."
-        ws = self.sh.worksheet(BLAD_KOSTEN)
-        rij = (ws.get(f"A{r}:E{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * 5
-        if getal(rij[4]) != laatste["bedrag"]:
-            return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
-        ws.batch_clear([f"A{r}:E{r}"])
+        bedrag = centen(laatste["bedrag"])
+        past = (lambda r: kosten_vinger(r) == v) if v else (lambda r: centen((list(r) + [""] * 5)[4]) == bedrag)
+        r = zoek_rij(self.kosten_rijen(), laatste["rij"], past, verplaats=v is not None)
+        if r is None:
+            return gewijzigd
+        self.sh.worksheet(BLAD_KOSTEN).batch_clear([f"A{r}:E{r}"])
         return f"Kostenregel {r} weggehaald."
 
     def instellen(self):
@@ -1083,6 +1219,58 @@ def gesprek_verlopen(conv):
     return (dt.datetime.now(dt.timezone.utc) - t) > dt.timedelta(hours=GESPREK_GELDIG_UUR)
 
 
+def stuur_veilig(chat, tekst):
+    """Stuurt een bericht; mislukt dat, dan nog één keer. Gooit nooit een fout."""
+    for poging in (1, 2):
+        try:
+            stuur(chat, tekst)
+            return True
+        except Exception as e:
+            print("Bericht versturen mislukt:", type(e).__name__)
+            if poging == 1:
+                time.sleep(2)
+    return False
+
+
+def noteer(sheet, status, chat, actie):
+    """Schrijft een bevestigde invoer in de sheet, in een volgorde die dubbele rijen voorkomt.
+
+    1. Eerst vastleggen dat het 'ja' verwerkt is (offset, gesprek dicht) en dát er een schrijfactie loopt.
+       Lukt dit niet, dan is er nog niets geschreven en wordt het 'ja' de volgende keer gewoon opnieuw gelezen.
+    2. Dan pas schrijven. Valt de run hierna om, dan leest de volgende run het 'ja' niet nog een keer
+       (geen dubbele rij) en meldt hij aan de hand van de markering dat de invoer nagekeken moet worden.
+    3. Na het schrijven is de invoer een feit: een mislukt antwoord of mislukt bewaren levert dan
+       geen 'dat lukte niet' meer op."""
+    status.setdefault("bezig", {})[chat] = actie_tekst(actie)
+    sheet.status_bewaren(status)
+    try:
+        antw, laatste = sheet.schrijf(actie)
+    except BotFout:
+        status["bezig"].pop(chat, None)              # controle vooraf hield het tegen: er is niets geschreven
+        raise
+    except Exception as e:
+        status["bezig"].pop(chat, None)
+        print("Schrijven mislukt:", type(e).__name__, e)
+        stuur_veilig(chat, f"Het noteren van {actie_tekst(actie)} ging mis. Kijk in de sheet of het er staat "
+                           "voordat je het opnieuw stuurt.")
+        return
+    status["bezig"].pop(chat, None)
+    status["laatste"][chat] = laatste
+    stuur_veilig(chat, antw)
+
+
+def meld_onderbroken(sheet, status):
+    """Stond er bij het starten nog een schrijfactie open, dan is de vorige run daar middenin gestopt."""
+    bezig = status.get("bezig") or {}
+    if not bezig:
+        return
+    for chat, wat in list(bezig.items()):
+        stuur_veilig(chat, f"Ik werd onderbroken tijdens het noteren van {wat}. Kijk in de sheet of het er staat "
+                           "voordat je het opnieuw stuurt.")
+    status["bezig"] = {}
+    sheet.status_bewaren(status)
+
+
 def verwerk_updates(updates, sheet, status, series, toegestaan):
     """Verwerkt een groep berichten. Geeft het aantal berichten van toegestane chats terug."""
     rijen = None
@@ -1106,23 +1294,25 @@ def verwerk_updates(updates, sheet, status, series, toegestaan):
             conv = status["gesprekken"].get(chat)
             if conv and gesprek_verlopen(conv):
                 conv = None
-            ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": toegestaan[chat]}
+            ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": toegestaan[chat],
+                   "laatste": status["laatste"].get(chat)}
             ctx["llm"] = lambda t, ctx=ctx: llm_beperkt(status, t, ctx)
             antw, conv, actie = verwerk(m["text"], conv, ctx)
-            if actie and actie["type"] == "ongedaan":
-                antw = sheet.maak_ongedaan(status["laatste"].pop(chat, None))
-                rijen = sheet.rijen()
-            elif actie and actie["type"] == "info":
-                antw = sheet.info(actie["wat"], ctx["vandaag"])
-            elif actie:
-                antw, laatste = sheet.schrijf(actie)
-                status["laatste"][chat] = laatste
-                rijen = sheet.rijen()
             if conv:
                 conv["bijgewerkt"] = dt.datetime.now(dt.timezone.utc).isoformat()
                 status["gesprekken"][chat] = conv
             else:
                 status["gesprekken"].pop(chat, None)
+            if actie and actie["type"] == "ongedaan":
+                antw = sheet.maak_ongedaan(status["laatste"].get(chat))
+                status["laatste"].pop(chat, None)
+                rijen = None                          # opnieuw laden bij het volgende bericht
+            elif actie and actie["type"] == "info":
+                antw = sheet.info(actie["wat"], ctx["vandaag"])
+            elif actie:
+                noteer(sheet, status, chat, actie)
+                rijen = None
+                continue
             if antw:
                 stuur(chat, antw)
         except BotFout as e:
@@ -1156,6 +1346,7 @@ def draai(blijf=True):
     status = sheet.status_laden()
     toegestaan = toegestane_chats()
     series = sheet.lijsten()
+    meld_onderbroken(sheet, status)
     start, laatste, wacht = time.monotonic(), None, 0
     while True:
         try:
