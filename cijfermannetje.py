@@ -122,6 +122,7 @@ CAT_WOORDEN = [
 ]
 INTENT_VERKOOP = r"\b(?:verkocht|verkoop|verkopen)\b"
 INTENT_INKOOP = r"\b(?:gekocht|kocht|inkoop|ingekocht|koop|aangeschaft|opgehaald)\b"
+INTENT_WEG = r"\b(?:verwijder\w*|wissen|weghalen|haal\w*\b.*\b(?:eruit|weg)|ongedaan\s+maken)\b"
 INTENT_KOSTEN = (r"\b(?:getankt|tanken|tank|benzine|diesel|brandstof|kosten|uitgegeven|postnl|dhl|"
                  r"gereedschap|verpakking|verzending|verzendkosten)\b")
 JA = {"ja", "j", "yes", "y", "ok", "oke", "okay", "klopt", "prima", "goed", "👍", "jep", "jawel", "doe maar"}
@@ -624,7 +625,8 @@ HULP = (
     "• /voorraad: wat er op voorraad staat\n"
     "• /kosten: totaal en laatste kostenregels\n"
     "• /laatste: de laatste invoer\n\n"
-    "Verder: /ongedaan haalt je laatste invoer weg, /annuleer stopt waar je mee bezig bent."
+    "Verder: /ongedaan (of 'verwijder het laatste') haalt je laatste invoer weg, "
+    "/annuleer stopt waar je mee bezig bent."
 )
 INFO_OPDRACHTEN = {"/overzicht": "overzicht", "/maand": "maand", "/kosten": "kosten", "/laatste": "laatste"}
 
@@ -849,6 +851,8 @@ def verwerk(tekst, conv, ctx):
     if not conv and low in ("overzicht", "voorraad", "status"):      # ook zonder schuine streep
         return ((voorraad_tekst(ctx["rijen"]), None, None) if low == "voorraad"
                 else (None, None, {"type": "info", "wat": "overzicht"}))
+    if re.search(INTENT_WEG, low):                    # 'haal het laatste toestel eruit', 'verwijder' ...
+        return None, None, {"type": "ongedaan"}
     intent = herken_intent(low)
     if conv and conv.get("wacht") == "intent":
         return antwoord_op(conv, tekst, ctx)
@@ -986,7 +990,7 @@ class Sheet:
                     or not is_leeg(rij_waarde(rij, "B")):
                 return "Die rij is inmiddels gewijzigd. Pas hem zelf aan in de sheet."
             ws.batch_clear([f"A{r}", f"C{r}:H{r}", f"Q{r}"])
-            return f"Inkoop in rij {r} weggehaald."
+            return f"Inkoop weggehaald: {laatste['model']} (rij {r})."
         if laatste["type"] == "verkoop":
             ws = self.sh.worksheet(BLAD_TEL)
             rij = (ws.get(f"A{r}:J{r}", value_render_option="UNFORMATTED_VALUE") or [[]])[0] + [""] * KOLOMMEN

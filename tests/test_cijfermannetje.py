@@ -251,6 +251,17 @@ class Overig(unittest.TestCase):
         self.assertIn("laat ik vallen", antw[1])
         self.assertEqual(conv["soort"], "verkoop")
 
+    def test_verwijderen_wordt_ongedaan_en_sluit_open_vraag(self):
+        for zin in ("haal het laatste toestel eruit de 14 pro 200 euro met batterij", "verwijder de laatste",
+                    "kun je dat weghalen", "haal die er maar weer uit weg", "ongedaan maken"):
+            _, conv, actie = gesprek("gekocht iphone 14", zin)       # er stond al een vraag open
+            self.assertEqual(actie, {"type": "ongedaan"}, zin)
+            self.assertIsNone(conv, zin)                  # de openstaande vraag vervalt
+
+    def test_opgehaald_blijft_een_inkoop(self):
+        antw, conv, actie = gesprek("opgehaald iphone 14 geen gebreken 250")
+        self.assertIn("Inkoop noteren?", antw[0])
+
     def test_commandos(self):
         self.assertIn("Voorbeelden", gesprek("/start")[0][0])
         self.assertIn("Er stond niets open", gesprek("/annuleer")[0][0])
