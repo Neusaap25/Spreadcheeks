@@ -34,4 +34,5 @@ jobs:
           SHEET_ID: ${{ secrets.SHEET_ID }}
           TOEGESTANE_CHATS: ${{ secrets.TOEGESTANE_CHATS }}
           GOOGLE_SLEUTEL_JSON: ${{ secrets.GOOGLE_SLEUTEL_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python cijfermannetje.py

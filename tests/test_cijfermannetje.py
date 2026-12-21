@@ -209,6 +209,20 @@ class Kosten(unittest.TestCase):
         self.assertEqual(actie["prijs"], 50.0)
         self.assertEqual(actie["wie"], "Anna")
 
+    def test_omschrijving_blijft_kort(self):
+        antw, _, _ = gesprek("ik was vandaag 35 euro kwijt aan postnl")
+        self.assertIn("Categorie: Verzending", antw[0])
+        self.assertIn("Omschrijving: Postnl", antw[0])
+        antw, _, _ = gesprek("vandaag bij de pompen 50 euro aan benzine betaald omdat de tank leeg was en ik moest rijden")
+        self.assertIn("Omschrijving: Benzine", antw[0])      # te lang: valt terug op de categorie
+
+    def test_kale_opslag_is_geen_prijs(self):
+        antw, _, _ = gesprek("heb een 14 pro max 256 opgehaald met kapotte achterkant voor 380")
+        self.assertNotIn("meerdere bedragen", antw[0])
+        self.assertEqual(c.bedrag_uit("256 380"), (380.0, False))
+        self.assertEqual(c.bedrag_uit("128"), (128.0, False))          # enig bedrag blijft gewoon een bedrag
+        self.assertEqual(c.bedrag_uit("256 euro en 380"), (256.0, False))
+
     def test_vraagt_categorie(self):
         antw, conv, _ = gesprek("kosten 12,50")
         self.assertIn("Welke categorie", antw[0])
@@ -255,6 +269,64 @@ class Overig(unittest.TestCase):
         import os
         os.environ["TOEGESTANE_CHATS"] = "123:Anna, 456:Piet"
         self.assertEqual(c.toegestane_chats(), {"123": "Anna", "456": "Piet"})
+
+
+class Vangnet(unittest.TestCase):
+    def test_uitkomst_wordt_gecontroleerd(self):
+        k = c.llm_naar_gevonden
+        self.assertIsNone(k({"soort": "onbekend"}, ctx()))
+        self.assertIsNone(k("onzin", ctx()))
+        self.assertIsNone(k({"soort": "wissen"}, ctx()))
+        u = k({"soort": "verkoop", "serie": "iPhone 99", "prijs": -5, "datum": "2099-01-01", "categorie": "Alcohol",
+               "gebreken": ["Hologram"], "extra": "x" * 50}, ctx())
+        self.assertEqual(u, {"intent": "verkoop"})     # alles ongeldige is genegeerd
+        u = k({"soort": "inkoop", "serie": "iPhone 13 Pro", "prijs": 450, "datum": "2026-12-20",
+               "gebreken": ["Batterij"], "extra": "128 GB zwart"}, ctx())
+        self.assertEqual(u["serie"], "iPhone 13 Pro")
+        self.assertEqual(u["soort"], "Alleen batterij")
+        self.assertEqual(u["prijs"], 450.0)
+        self.assertEqual(u["datum"], "2026-12-20")
+
+    def test_vangnet_gaat_nog_steeds_via_bevestiging(self):
+        def nep(tekst):
+            return c.llm_naar_gevonden({"soort": "verkoop", "serie": "iPhone 14", "prijs": 250}, ctx())
+        antw, conv, actie = gesprek("die 14 is weg voor 250", cx=ctx(llm=nep))
+        self.assertIn("Verkoop noteren?", antw[0])
+        self.assertIsNone(actie)                       # nog niets geschreven
+        antw, conv, actie = gesprek("die 14 is weg voor 250", "ja", cx=ctx(llm=nep))
+        self.assertEqual(actie["type"], "verkoop")
+
+    def test_zonder_vangnet_of_bij_falen_blijft_het_oude_gedrag(self):
+        antw, _, _ = gesprek("hallo hoe gaat het", cx=ctx(llm=lambda t: None))
+        self.assertIn("/hulp", antw[0])
+
+    def test_werkwoord_herkend_dan_geen_llm_nodig(self):
+        aangeroepen = []
+        gesprek("gekocht iphone 14 geen gebreken 250", cx=ctx(llm=lambda t: aangeroepen.append(t)))
+        self.assertEqual(aangeroepen, [])
+
+    def test_dagmaximum(self):
+        import os
+        os.environ["GEMINI_API_KEY"] = "test"
+        orig = c.llm_lees
+        n = []
+        c.llm_lees = lambda t, cx: n.append(1)
+        try:
+            status = {}
+            for _ in range(c.LLM_MAX_PER_DAG + 5):
+                c.llm_beperkt(status, "tekst", ctx())
+            self.assertEqual(len(n), c.LLM_MAX_PER_DAG)
+            c.llm_beperkt(status, "tekst", ctx(vandaag=VANDAAG + dt.timedelta(days=1)))   # nieuwe dag, teller reset
+            self.assertEqual(len(n), c.LLM_MAX_PER_DAG + 1)
+        finally:
+            c.llm_lees = orig
+            del os.environ["GEMINI_API_KEY"]
+
+    def test_geen_sleutel_geen_aanroep(self):
+        import os
+        os.environ.pop("GEMINI_API_KEY", None)
+        self.assertIsNone(c.llm_beperkt({}, "tekst", ctx()))
+        self.assertIsNone(c.llm_lees("tekst", ctx()))
 
 
 if __name__ == "__main__":

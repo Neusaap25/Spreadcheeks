@@ -13,7 +13,8 @@ Telegram-bot die inkoop, verkoop en kosten in een Google Sheet zet.
 | `/ongedaan` | haalt de laatste invoer van jou weg |
 | `/annuleer` | stopt waar je mee bezig bent |
 
-De bot schrijft pas na jouw `ja`. Datums: standaard vandaag; `gisteren`, `15-12` en `15 december` werken ook.
+Begrijpt de bot een zin niet (bijvoorbeeld 'die 13 pro is gisteren weg voor 480'), dan vraagt hij het LLM-vangnet (Gemini) om de zin te lezen.
+Ook dan schrijft de bot pas na jouw `ja`. Datums: standaard vandaag; `gisteren`, `15-12` en `15 december` werken ook.
 Kolom Wie (Q) laat zien wie een inkoop heeft genoteerd.
 
 ## Hoe het werkt
@@ -27,7 +28,7 @@ Kolom Wie (Q) laat zien wie een inkoop heeft genoteerd.
 ## Instellingen
 
 In `.env` (lokaal, staat in `.gitignore`) of als GitHub-secret:
-`TELEGRAM_BOT_TOKEN`, `SHEET_ID`, `TOEGESTANE_CHATS`, en `GOOGLE_SLEUTEL_JSON` (de inhoud van `sleutel.json`;
+`TELEGRAM_BOT_TOKEN`, `SHEET_ID`, `TOEGESTANE_CHATS`, `GEMINI_API_KEY` (optioneel, voor het vangnet) en `GOOGLE_SLEUTEL_JSON` (de inhoud van `sleutel.json`;
 lokaal volstaat het bestand `sleutel.json` naast het script).
 
 ## Opdrachten
@@ -50,3 +51,11 @@ python -m unittest discover -s tests          # tests
 - Nieuwe rijen komen op de eerste vrije plek onder de laatste ingevulde rij van het blad Telefoons.
   De sheet heeft 1000 rijen; daarna moet je zelf rijen toevoegen.
 - Een gesprek dat een dag stil ligt, vervalt.
+
+## LLM-vangnet (Gemini)
+
+- Alleen gebruikt als de vaste regels geen werkwoord (gekocht, verkocht, kosten) herkennen. Zonder `GEMINI_API_KEY` staat het uit.
+- Kostenbescherming: maximaal 20 aanroepen per dag (`LLM_MAX_PER_DAG`), berichten worden afgekapt op 300 tekens, alleen toegestane chats.
+- Wat naar Google gaat: de tekst van het bericht en de lijst met modellen. Geen namen, geen sheet, geen chat-ID's.
+- Elke uitkomst wordt gecontroleerd (modelnaam, bedragen, datum) en gaat daarna nog door de bevestigingsstap.
+- Valt het LLM weg (tegoed op, storing), dan werkt de bot gewoon zonder.
