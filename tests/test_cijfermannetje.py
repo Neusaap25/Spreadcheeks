@@ -949,5 +949,68 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertNotIn("1", self.bewaard()["laatste"])
 
 
+class Storingsmelding(unittest.TestCase):
+    """Bij een mislukte run krijgt de beheerder een bericht: direct, en daarna hooguit ongeveer één per uur."""
+
+    def setUp(self):
+        self.orig = (c.stuur, c.vorige_run_mislukt, c.time, dict(c.os.environ))
+        self.verstuurd = []
+        c.stuur = lambda chat, tekst: self.verstuurd.append((chat, tekst))
+        c.time = type("NepTijd", (), {"sleep": staticmethod(lambda s: None)})
+        c.os.environ["TOEGESTANE_CHATS"] = "11:Anna,22:Piet"
+        c.os.environ["GITHUB_REPOSITORY"], c.os.environ["GITHUB_RUN_ID"] = "iemand/repo", "5"
+
+    def tearDown(self):
+        c.stuur, c.vorige_run_mislukt, c.time, omgeving = self.orig
+        c.os.environ.clear()
+        c.os.environ.update(omgeving)
+
+    def test_wanneer_er_gemeld_wordt(self):
+        self.assertTrue(c.moet_melden(False, 30))      # eerste mislukte run
+        self.assertTrue(c.moet_melden(None, 30))       # onbekend: liever een keer te veel
+        self.assertFalse(c.moet_melden(True, 30))      # storing duurt voort: niet elke twee minuten
+        self.assertTrue(c.moet_melden(True, 0))        # maar wel ongeveer één keer per uur
+        self.assertEqual(sum(c.moet_melden(True, m) for m in range(0, 60, 2)), 1)
+
+    def test_eerste_melding_gaat_naar_de_beheerder(self):
+        c.vorige_run_mislukt = lambda: False
+        self.assertEqual(c.meld_storing(), "Storing gemeld")
+        chat, tekst = self.verstuurd[0]
+        self.assertEqual(chat, "11")                   # alleen de eerste chat, niet iedereen
+        self.assertIn("liep vast", tekst)
+        self.assertIn("github.com/iemand/repo/actions/runs/5", tekst)
+
+    def test_voortdurende_storing(self):
+        c.vorige_run_mislukt = lambda: True
+        echt = c.dt.datetime
+
+        class Klok(echt):
+            minuut = 30
+
+            @classmethod
+            def now(cls, tz=None):
+                return echt(2026, 12, 21, 10, cls.minuut, tzinfo=tz)
+        c.dt.datetime = Klok
+        try:
+            self.assertIn("al gemeld", c.meld_storing())
+            self.assertEqual(self.verstuurd, [])
+            Klok.minuut = 0
+            self.assertEqual(c.meld_storing(), "Storing gemeld")
+            self.assertIn("nog steeds vast", self.verstuurd[0][1])
+        finally:
+            c.dt.datetime = echt
+
+    def test_zonder_beheerder_of_bij_mislukt_versturen_geen_crash(self):
+        c.vorige_run_mislukt = lambda: False
+        c.stuur = lambda chat, tekst: (_ for _ in ()).throw(c.BotFout("onbereikbaar"))
+        self.assertEqual(c.meld_storing(), "Melden mislukt")
+        c.os.environ["TOEGESTANE_CHATS"] = ""
+        self.assertIn("niets gemeld", c.meld_storing())
+
+    def test_vorige_run_zonder_github_is_onbekend(self):
+        c.os.environ.pop("GITHUB_TOKEN", None)
+        self.assertIsNone(c.vorige_run_mislukt())
+
+
 if __name__ == "__main__":
     unittest.main()

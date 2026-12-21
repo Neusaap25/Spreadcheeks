@@ -1474,6 +1474,53 @@ def chatnummers():
             print(m["chat"]["id"], "|", m["from"].get("first_name"), "|", (m.get("text") or "")[:30])
 
 
+def vorige_run_mislukt():
+    """Kijkt bij GitHub of de vorige afgeronde run van deze workflow ook al mislukte.
+    Geeft True/False, of None als dat niet te achterhalen is."""
+    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
+    if not repo or not token:
+        return None
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/bot.yml/runs?status=completed&per_page=5"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}",
+                                               "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            runs = json.load(r).get("workflow_runs", [])
+    except Exception:
+        return None
+    eigen = os.environ.get("GITHUB_RUN_ID")
+    for run in runs:
+        # 'cancelled' slaan we over: dat is een run die in de wachtrij is ingehaald, geen storing.
+        if str(run.get("id")) != eigen and run.get("conclusion") in ("success", "failure", "timed_out"):
+            return run["conclusion"] != "success"
+    return None
+
+
+def moet_melden(vorige_mislukt, minuut):
+    """Eerste mislukte run: altijd melden. Duurt de storing voort, dan nog ongeveer één keer per uur
+    (de runs komen elke twee minuten, dus per uur valt er één in de eerste twee minuten)."""
+    return vorige_mislukt is not True or minuut < 2
+
+
+def meld_storing():
+    """Wordt door de workflow aangeroepen als een run is mislukt. Stuurt de beheerder (de eerste chat
+    in TOEGESTANE_CHATS) een bericht. Bevat bewust geen details uit de fout: die staan in het logboek."""
+    chats = list(toegestane_chats())
+    if not chats:
+        return "Geen beheerder bekend, niets gemeld"
+    vorige = vorige_run_mislukt()
+    if not moet_melden(vorige, dt.datetime.now(dt.timezone.utc).minute):
+        return "Storing duurt voort; dit uur al gemeld"
+    waar = ""
+    if os.environ.get("GITHUB_REPOSITORY") and os.environ.get("GITHUB_RUN_ID"):
+        waar = (f"\nLogboek: https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+                f"/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+    tekst = ("⚠️ De bot loopt nog steeds vast. Ik blijf het elke twee minuten proberen." if vorige else
+             "⚠️ De bot liep vast bij het verwerken van berichten. Over twee minuten probeer ik het vanzelf "
+             "opnieuw. Stuurde je net een 'ja', kijk dan in de sheet of het er staat.")
+    return "Storing gemeld" if stuur_veilig(chats[0], tekst + waar) else "Melden mislukt"
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -1485,9 +1532,12 @@ def main():
     ap.add_argument("--instellen", action="store_true")
     ap.add_argument("--menu", action="store_true", help="zet het opdrachtenmenu in Telegram")
     ap.add_argument("--chatnummers", action="store_true")
+    ap.add_argument("--meld-storing", action="store_true", help="stuur de beheerder een bericht dat een run mislukte")
     a = ap.parse_args()
     try:
-        if a.instellen:
+        if a.meld_storing:
+            print(meld_storing())
+        elif a.instellen:
             print("\n".join(Sheet().instellen()))
         elif a.menu:
             print(menu_instellen())
