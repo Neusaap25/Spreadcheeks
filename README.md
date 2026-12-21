@@ -59,3 +59,10 @@ python -m unittest discover -s tests          # tests
 - Wat naar Google gaat: de tekst van het bericht en de lijst met modellen. Geen namen, geen sheet, geen chat-ID's.
 - Elke uitkomst wordt gecontroleerd (modelnaam, bedragen, datum) en gaat daarna nog door de bevestigingsstap.
 - Valt het LLM weg (tegoed op, storing), dan werkt de bot gewoon zonder.
+
+## Snelheid
+
+- cron-job.org start de workflow elke 2 minuten (08:00-23:00). Je eerste bericht wordt dus binnen ongeveer 2 minuten beantwoord.
+- Na een bericht blijft de run nog 3 minuten luisteren (maximaal 8 minuten per run). Vervolgvragen van een gesprek krijgen daardoor direct antwoord. Bij stilte stopt de run vanzelf.
+- Twee runs tegelijk kunnen niet: de workflow zet ze in een wachtrij, zodat een bericht nooit dubbel wordt verwerkt.
+- `python cijfermannetje.py --eenmalig` luistert niet door (handig bij testen).

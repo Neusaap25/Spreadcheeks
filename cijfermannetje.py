@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -938,14 +939,10 @@ def gesprek_verlopen(conv):
     return (dt.datetime.now(dt.timezone.utc) - t) > dt.timedelta(hours=GESPREK_GELDIG_UUR)
 
 
-def draai():
-    sheet = Sheet()
-    status = sheet.status_laden()
-    toegestaan = toegestane_chats()
-    updates = telegram("getUpdates", offset=status["offset"], timeout=0, allowed_updates=["message"])
-    print(f"{len(updates)} nieuw(e) bericht(en)")
-    series = sheet.lijsten()
+def verwerk_updates(updates, sheet, status, series, toegestaan):
+    """Verwerkt een groep berichten. Geeft het aantal berichten van toegestane chats terug."""
     rijen = None
+    aantal = 0
     for u in updates:
         status["offset"] = u["update_id"] + 1
         m = u.get("message")
@@ -959,6 +956,7 @@ def draai():
                     status["onbekend"].append(chat)
                     stuur(chat, f"Hoi! Je staat nog niet op de lijst. Geef dit nummer door aan de beheerder: {chat}")
                 continue
+            aantal += 1
             if rijen is None:
                 rijen = sheet.rijen()
             conv = status["gesprekken"].get(chat)
@@ -997,6 +995,41 @@ def draai():
                 pass
         finally:
             sheet.status_bewaren(status)
+    return aantal
+
+
+STIL_NA_SECONDEN = 180      # zo lang blijft de bot na het laatste bericht luisteren
+MAX_RUN_SECONDEN = 480      # nooit langer dan dit in één run
+LUISTER_SECONDEN = 25       # Telegram houdt het verzoek zo lang open en antwoordt direct bij een bericht
+
+
+def draai(blijf=True):
+    """Haalt berichten op. Is er een bericht van een toegestane chat, dan blijft de run nog even luisteren,
+    zodat de vervolgvragen van een gesprek meteen beantwoord worden. Bij stilte stopt hij vanzelf."""
+    sheet = Sheet()
+    status = sheet.status_laden()
+    toegestaan = toegestane_chats()
+    series = sheet.lijsten()
+    start, laatste, wacht = time.monotonic(), None, 0
+    while True:
+        try:
+            updates = telegram("getUpdates", offset=status["offset"], timeout=wacht, allowed_updates=["message"])
+        except BotFout as e:
+            if laatste is None:
+                raise
+            print("Luisteren gestopt:", e)
+            break
+        if updates:
+            print(f"{len(updates)} nieuw(e) bericht(en)")
+            if verwerk_updates(updates, sheet, status, series, toegestaan):
+                laatste = time.monotonic()
+        if not blijf or laatste is None:
+            break
+        nu = time.monotonic()
+        if nu - laatste > STIL_NA_SECONDEN or nu - start > MAX_RUN_SECONDEN:
+            break
+        wacht = LUISTER_SECONDEN
+    print(f"klaar na {time.monotonic() - start:.0f} seconden")
 
 
 def proef(berichten, gebruik_llm=False):
@@ -1029,6 +1062,7 @@ def main():
     ap = argparse.ArgumentParser(description="Cijfermannetje")
     ap.add_argument("--proef", nargs="+", metavar="TEKST")
     ap.add_argument("--met-llm", action="store_true", help="bij --proef: ook het LLM-vangnet gebruiken")
+    ap.add_argument("--eenmalig", action="store_true", help="niet blijven luisteren na een bericht")
     ap.add_argument("--instellen", action="store_true")
     ap.add_argument("--chatnummers", action="store_true")
     a = ap.parse_args()
@@ -1040,7 +1074,7 @@ def main():
         elif a.proef:
             proef(a.proef, a.met_llm)
         else:
-            draai()
+            draai(blijf=not a.eenmalig)
     except BotFout as e:
         print("FOUT:", e)
         sys.exit(1)

@@ -329,5 +329,69 @@ class Vangnet(unittest.TestCase):
         self.assertIsNone(c.llm_lees("tekst", ctx()))
 
 
+class Luisteren(unittest.TestCase):
+    """De luisterlus van draai(): blijft na een bericht luisteren en stopt bij stilte, nooit eindeloos."""
+
+    def opzet(self, antwoorden):
+        klok = {"t": 0.0}
+        aanroepen = []
+
+        class NepTijd:
+            @staticmethod
+            def monotonic():
+                return klok["t"]
+
+        class NepSheet:
+            def status_laden(self):
+                return {"offset": 0}
+
+            def lijsten(self):
+                return SERIES
+
+        def nep_telegram(methode, **velden):
+            aanroepen.append(velden.get("timeout"))
+            klok["t"] += velden.get("timeout") or 0       # een lange poll kost echt tijd
+            return antwoorden(len(aanroepen))
+
+        self.orig = (c.time, c.Sheet, c.telegram, c.verwerk_updates, c.toegestane_chats)
+        c.time, c.Sheet, c.telegram = NepTijd, NepSheet, nep_telegram
+        c.verwerk_updates = lambda updates, *a: len(updates)
+        c.toegestane_chats = lambda: {"1": "Anna"}
+        return aanroepen
+
+    def tearDown(self):
+        c.time, c.Sheet, c.telegram, c.verwerk_updates, c.toegestane_chats = self.orig
+
+    def test_zonder_berichten_stopt_hij_meteen(self):
+        aanroepen = self.opzet(lambda n: [])
+        c.draai()
+        self.assertEqual(aanroepen, [0])
+
+    def test_na_een_bericht_blijft_hij_luisteren_en_stopt_bij_stilte(self):
+        aanroepen = self.opzet(lambda n: [{"update_id": 1}] if n == 1 else [])
+        c.draai()
+        self.assertEqual(aanroepen[0], 0)
+        self.assertTrue(all(w == c.LUISTER_SECONDEN for w in aanroepen[1:]))
+        totaal = sum(w or 0 for w in aanroepen)
+        self.assertGreater(totaal, c.STIL_NA_SECONDEN)
+        self.assertLess(totaal, c.STIL_NA_SECONDEN + 2 * c.LUISTER_SECONDEN)
+
+    def test_nieuw_bericht_verlengt_het_luisteren(self):
+        aanroepen = self.opzet(lambda n: [{"update_id": n}] if n in (1, 5) else [])
+        c.draai()
+        self.assertGreater(len(aanroepen), 5 + c.STIL_NA_SECONDEN // c.LUISTER_SECONDEN - 1)
+
+    def test_nooit_langer_dan_het_maximum(self):
+        aanroepen = self.opzet(lambda n: [{"update_id": n}])        # er komt altijd een bericht
+        c.draai()
+        totaal = sum(w or 0 for w in aanroepen)
+        self.assertLessEqual(totaal, c.MAX_RUN_SECONDEN + c.LUISTER_SECONDEN)
+
+    def test_eenmalig_blijft_niet_hangen(self):
+        aanroepen = self.opzet(lambda n: [{"update_id": 1}])
+        c.draai(blijf=False)
+        self.assertEqual(aanroepen, [0])
+
+
 if __name__ == "__main__":
     unittest.main()
