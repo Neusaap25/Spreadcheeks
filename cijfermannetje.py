@@ -736,8 +736,9 @@ def samenvatting(conv, ctx):
         regels = ["Inkoop noteren?", f"• Datum: {datum}", f"• Model: {model_tekst(d)}",
                   f"• Soort: {d['soort']}" + (f" ({d['gebrek']})" if d.get("gebrek") and d["gebrek"] != d["soort"] else ""),
                   f"• Inkoopprijs: {eur(d['prijs'])}"]
-        if d.get("onderdelen"):
-            regels.append(f"• Onderdelen: {eur(d['onderdelen'])}")
+        ond = d.get("onderdelen") or 0.0                # altijd tonen, ook als het nul is
+        regels.append(f"• Onderdelen: {eur(ond) if ond else 'geen'}")
+        regels.append(f"• Totale kosten: {eur(d['prijs'] + ond)}")
         regels.append(f"• Wie: {ctx['wie']}")
     elif s == "verkoop":
         rij = ctx["rijen"][d["rij"] - 1]

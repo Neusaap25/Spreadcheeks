@@ -179,6 +179,16 @@ class KleurEnGeheugen(unittest.TestCase):
         self.assertEqual(actie["model"], "iPhone 13 Pro 256 GB blauw")
         self.assertEqual(actie["serie"], "iPhone 13 Pro")
 
+    def test_bevestiging_toont_altijd_de_onderdelen(self):
+        antw, _, _ = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225", "ja")
+        self.assertIn("• Onderdelen: € 13,97", antw[1])
+        self.assertIn("• Totale kosten: € 238,97", antw[1])
+        antw, _, _ = gesprek("gekocht iphone 13 pro max zwart 128gb alleen batterij 225", "geen")
+        self.assertIn("• Onderdelen: geen", antw[1])
+        antw, _, _ = gesprek("gekocht iphone 14 zwart 128gb geen " + "gebreken 250")
+        self.assertIn("• Onderdelen: geen", antw[0])
+        self.assertIn("• Totale kosten: € 250,00", antw[0])
+
     def test_wat_al_genoemd_is_wordt_niet_nog_eens_gevraagd(self):
         antw, conv, _ = gesprek("gekocht iphone 14 zwart geen gebreken 250")
         self.assertIn("Hoeveel geheugen", antw[0])
