@@ -526,7 +526,10 @@ def zoek_onderdeel(rijen, onderdeel, serie):
     """Geeft (rijnummer|None, aantal) van een onderdeel in het blad Onderdelen."""
     for i, r in enumerate(rijen[1:], start=2):
         r = list(r) + [""] * 3
-        if str(r[0]).strip().lower() == onderdeel.lower() and str(r[1]).strip().lower() == serie.lower():
+        # Eén onderdeel kan op meerdere modellen passen: 'iPhone 12 / iPhone 12 Pro' geldt voor allebei.
+        cel = str(r[1]).strip().lower()
+        if str(r[0]).strip().lower() == onderdeel.lower() and (
+                cel == serie.lower() or serie.lower() in [x.strip() for x in cel.split("/")]):
             return i, int(getal(r[2]) or 0)
     return None, 0
 

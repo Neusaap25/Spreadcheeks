@@ -1038,6 +1038,19 @@ class Onderdelenvoorraad(unittest.TestCase):
         self.assertIn("kon ik niet bijwerken", tekst)
         self.assertEqual(self.aantal(s, 2), 3)
 
+    def test_een_onderdeel_voor_twee_modellen(self):
+        blad = [["Onderdeel", "Serie", "Aantal"], ["Batterij", "iPhone 12 / iPhone 12 Pro", 4],
+                ["Batterij", "iPhone 12 Pro Max", 1]]
+        self.assertEqual(c.zoek_onderdeel(blad, "Batterij", "iPhone 12"), (2, 4))
+        self.assertEqual(c.zoek_onderdeel(blad, "Batterij", "iPhone 12 Pro"), (2, 4))
+        self.assertEqual(c.zoek_onderdeel(blad, "Batterij", "iPhone 12 Pro Max"), (3, 1))
+        self.assertEqual(c.zoek_onderdeel(blad, "Batterij", "iPhone 12 mini"), (None, 0))
+        s = nep_sheet()
+        s.bladen[c.BLAD_ONDERDELEN] = NepBlad(blad)
+        s.schrijf(dict(BATTERIJ, model="iPhone 12 Pro", serie="iPhone 12 Pro"))
+        s.schrijf(dict(BATTERIJ, model="iPhone 12", serie="iPhone 12"))
+        self.assertEqual(self.aantal(s, 2), 2)                      # beide uit dezelfde stapel
+
     def test_voorraad_invullen(self):
         s = sheet_met_onderdelen()
         self.assertEqual(s.zet_onderdeel("Batterij", "iPhone 13", 7), 2)           # bestaande regel bijgewerkt
