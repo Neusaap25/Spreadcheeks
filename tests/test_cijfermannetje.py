@@ -1139,6 +1139,15 @@ class Storingsmelding(unittest.TestCase):
         c.os.environ["TOEGESTANE_CHATS"] = ""
         self.assertIn("niets gemeld", c.meld_storing())
 
+    def test_lijst_met_chats_overleeft_plakfouten(self):
+        goed = {"11": "Anna", "22": "Piet"}
+        for waarde in ("11:Anna,22:Piet", "TOEGESTANE_CHATS=11:Anna,22:Piet", ' "11:Anna, 22:Piet" \n',
+                       "11:Anna,\n22:Piet,", "11 : Anna ; 22 : Piet"):
+            c.os.environ["TOEGESTANE_CHATS"] = waarde
+            self.assertEqual(c.toegestane_chats(), goed, waarde)
+        c.os.environ["TOEGESTANE_CHATS"] = "Anna"
+        self.assertEqual(c.toegestane_chats(), {})
+
     def test_vorige_run_zonder_github_is_onbekend(self):
         c.os.environ.pop("GITHUB_TOKEN", None)
         self.assertIsNone(c.vorige_run_mislukt())

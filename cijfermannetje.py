@@ -56,10 +56,16 @@ def geheim(naam):
 
 def toegestane_chats():
     uit = {}
-    for deel in os.environ.get("TOEGESTANE_CHATS", "").split(","):
+    # Vergevingsgezind bij plakfouten: 'TOEGESTANE_CHATS=' ervoor, aanhalingstekens, spaties of regeleinden.
+    ruw = os.environ.get("TOEGESTANE_CHATS", "").strip().strip("\"'")
+    if "=" in ruw:
+        ruw = ruw.split("=", 1)[1].strip().strip("\"'")
+    for deel in re.split(r"[,;\n]+", ruw):
         if ":" in deel:
             nr, naam = deel.split(":", 1)
-            uit[nr.strip()] = naam.strip() or nr.strip()
+            nr = re.sub(r"[^\d\-]", "", nr)
+            if nr:
+                uit[nr] = naam.strip() or nr
     return uit
 
 
