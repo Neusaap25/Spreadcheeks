@@ -25,6 +25,7 @@ from statistics import median
 
 MAP = Path(__file__).resolve().parent
 BLAD_TEL, BLAD_KOSTEN, BLAD_LIJSTEN, BLAD_STATUS = "Telefoons", "Kosten", "Lijsten", "Botstatus"
+BLAD_ONDERDELEN = "Onderdelen"      # voorraad losse onderdelen: Onderdeel, Serie, Aantal
 CATEGORIEEN = ["Benzine", "Verzending", "Gereedschap", "Verpakking", "Overig"]
 KOLOMMEN = 17                       # A t/m Q op het blad Telefoons (Q = Wie)
 GESPREK_GELDIG_UUR = 24
@@ -512,6 +513,45 @@ KOPPEN_TEL = {"A": "inkoopdatum", "B": "verkoopdatum", "C": "telefoonmodel", "D"
 KOPPEN_KOSTEN = {"A": "datum", "B": "wie", "C": "omschrijving", "D": "categorie", "E": "bedrag"}
 
 
+KOPPEN_ONDERDELEN = {"A": "onderdeel", "B": "serie", "C": "aantal"}
+
+
+def onderdelen_nodig(gebrek):
+    """Welke onderdelen horen bij de genoemde gebreken ('Batterij, scherm' -> ['Batterij', 'Scherm'])."""
+    namen = {n.lower(): n for n, _ in GEBREKEN}
+    return [namen[x.strip().lower()] for x in str(gebrek or "").split(",") if x.strip().lower() in namen]
+
+
+def zoek_onderdeel(rijen, onderdeel, serie):
+    """Geeft (rijnummer|None, aantal) van een onderdeel in het blad Onderdelen."""
+    for i, r in enumerate(rijen[1:], start=2):
+        r = list(r) + [""] * 3
+        if str(r[0]).strip().lower() == onderdeel.lower() and str(r[1]).strip().lower() == serie.lower():
+            return i, int(getal(r[2]) or 0)
+    return None, 0
+
+
+def onderdelen_tekst(rijen):
+    """Overzicht van de onderdelenvoorraad voor Telegram."""
+    if rijen is None:
+        return "Er is nog geen blad Onderdelen in de sheet."
+    groepen, totaal = {}, 0
+    for r in rijen[1:]:
+        r = list(r) + [""] * 3
+        if is_leeg(r[0]):
+            continue
+        n = int(getal(r[2]) or 0)
+        totaal += n
+        groepen.setdefault(str(r[0]).strip(), []).append((str(r[1]).strip() or "algemeen", n))
+    if not groepen:
+        return "Er staan nog geen onderdelen in de sheet."
+    regels = [f"📦 Onderdelen op voorraad: {totaal} stuks"]
+    for naam, lijst in groepen.items():
+        regels.append(f"\n{naam} ({sum(n for _, n in lijst)})")
+        regels += [f"• {serie}: {n}" + (" ⚠️ op" if n <= 0 else "") for serie, n in lijst]
+    return "\n".join(regels)
+
+
 def controleer_koppen(kop, verwacht, blad):
     """Stopt met een duidelijke melding als de kolommen van een blad verschoven zijn.
     Zonder deze controle zou de bot na het invoegen van een kolom in de verkeerde kolommen schrijven."""
@@ -578,7 +618,7 @@ def voorraad_tekst(rijen):
 # ----------------------------------------------------- overzichten lezen
 MAAND_AFK = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 MENU = [("overzicht", "Cijfers: winst, voorraad, saldo"), ("maand", "Verkocht en winst per maand"),
-        ("voorraad", "Wat er op voorraad staat"), ("kosten", "Kosten: totaal en laatste regels"),
+        ("voorraad", "Wat er op voorraad staat"), ("onderdelen", "Onderdelen op voorraad"), ("kosten", "Kosten: totaal en laatste regels"),
         ("laatste", "Laatste invoer"), ("ongedaan", "Laatste invoer van mij weghalen"),
         ("annuleer", "Stoppen waar ik mee bezig ben"), ("hulp", "Uitleg en voorbeelden")]
 
@@ -705,12 +745,14 @@ HULP = (
     "• /overzicht: winst, voorraad en saldo\n"
     "• /maand: verkocht en winst per maand\n"
     "• /voorraad: wat er op voorraad staat\n"
+    "• /onderdelen: welke onderdelen er nog liggen\n"
     "• /kosten: totaal en laatste kostenregels\n"
     "• /laatste: de laatste invoer\n\n"
     "Verder: /ongedaan (of 'verwijder het laatste') haalt na een 'ja' je laatste invoer weg, "
     "/annuleer stopt waar je mee bezig bent."
 )
-INFO_OPDRACHTEN = {"/overzicht": "overzicht", "/maand": "maand", "/kosten": "kosten", "/laatste": "laatste"}
+INFO_OPDRACHTEN = {"/overzicht": "overzicht", "/maand": "maand", "/kosten": "kosten", "/laatste": "laatste",
+                   "/onderdelen": "onderdelen"}
 
 
 # ---------------------------------------------------------------- gesprek
@@ -739,6 +781,11 @@ def samenvatting(conv, ctx):
         ond = d.get("onderdelen") or 0.0                # altijd tonen, ook als het nul is
         regels.append(f"• Onderdelen: {eur(ond) if ond else 'geen'}")
         regels.append(f"• Totale kosten: {eur(d['prijs'] + ond)}")
+        if ctx.get("onderdelen") is not None:
+            for deel in onderdelen_nodig(d.get("gebrek")):
+                _, n = zoek_onderdeel(ctx["onderdelen"], deel, d["serie"])
+                regels.append(f"• Uit voorraad: {deel.lower()} {d['serie']} ({n} → {n - 1})" if n > 0 else
+                              f"• ⚠️ Geen {deel.lower()} voor {d['serie']} op voorraad")
         regels.append(f"• Wie: {ctx['wie']}")
     elif s == "verkoop":
         rij = ctx["rijen"][d["rij"] - 1]
@@ -761,7 +808,7 @@ def maak_actie(conv, ctx):
     if s == "inkoop":
         return {"type": "inkoop", "datum": datum, "model": model_tekst(d), "serie": d["serie"], "soort": d["soort"],
                 "gebrek": d.get("gebrek") or "", "prijs": d["prijs"], "onderdelen": d.get("onderdelen") or 0.0,
-                "wie": ctx["wie"]}
+                "wie": ctx["wie"], "delen": onderdelen_nodig(d.get("gebrek"))}
     if s == "verkoop":
         return {"type": "verkoop", "rij": d["rij"], "vinger": d.get("vinger"), "datum": datum, "prijs": d["prijs"]}
     return {"type": "kosten", "datum": datum, "wie": ctx["wie"], "omschrijving": d.get("omschrijving") or d["categorie"],
@@ -1093,6 +1140,48 @@ class Sheet:
         controleer_koppen(ruw[0], KOPPEN_KOSTEN, BLAD_KOSTEN)
         return ruw
 
+    def onderdelen_rijen(self):
+        """Rijen van het blad Onderdelen, of None als dat blad (nog) niet bestaat."""
+        try:
+            ws = self.sh.worksheet(BLAD_ONDERDELEN)
+        except Exception as e:
+            if type(e).__name__ in ("WorksheetNotFound", "KeyError"):
+                return None
+            raise
+        ruw = ws.get("A1:C500", value_render_option="UNFORMATTED_VALUE") or [[]]
+        controleer_koppen(ruw[0], KOPPEN_ONDERDELEN, BLAD_ONDERDELEN)
+        return ruw
+
+    def boek_onderdelen(self, delen, serie, stap):
+        """Haalt onderdelen uit de voorraad (stap -1) of zet ze terug (+1).
+        Geeft (geboekt [(onderdeel, nieuw aantal)], tekort [onderdeel]). Gaat nooit onder nul."""
+        rijen = self.onderdelen_rijen()
+        geboekt, tekort = [], []
+        if rijen is None:
+            return geboekt, tekort
+        ws = self.sh.worksheet(BLAD_ONDERDELEN)
+        for deel in delen:
+            r, n = zoek_onderdeel(rijen, deel, serie)
+            if r is None or n + stap < 0:
+                tekort.append(deel)
+                continue
+            ws.update(range_name=f"C{r}", values=[[n + stap]], value_input_option="USER_ENTERED")
+            rijen[r - 1] = (list(rijen[r - 1]) + [""] * 3)[:2] + [n + stap]
+            geboekt.append((deel, n + stap))
+        return geboekt, tekort
+
+    def zet_onderdeel(self, onderdeel, serie, aantal):
+        """Zet de voorraad van een onderdeel op een aantal; maakt de regel aan als die er nog niet is."""
+        rijen = self.onderdelen_rijen()
+        if rijen is None:
+            raise BotFout("Blad 'Onderdelen' ontbreekt: draai eerst --instellen")
+        r, _ = zoek_onderdeel(rijen, onderdeel, serie)
+        if r is None:
+            r = max([i for i, rij in enumerate(rijen, start=1) if any(not is_leeg(x) for x in rij[:3])] or [1]) + 1
+        self.sh.worksheet(BLAD_ONDERDELEN).update(range_name=f"A{r}:C{r}", values=[[onderdeel, serie, aantal]],
+                                                  value_input_option="USER_ENTERED")
+        return r
+
     def lijsten(self):
         ruw = self.sh.worksheet(BLAD_LIJSTEN).get("A2:B200")
         series = [r[0] for r in ruw if r and r[0].strip()]
@@ -1137,8 +1226,21 @@ class Sheet:
                 {"range": f"C{r}:H{r}", "values": [[actie["model"], actie["serie"], actie["soort"],
                                                     actie["gebrek"], actie["prijs"], ond]]},
                 {"range": f"Q{r}", "values": [[actie["wie"]]]}], value_input_option="USER_ENTERED")
-            return (f"✅ Inkoop genoteerd in rij {r}: {actie['model']} voor {eur(actie['prijs'])}.",
-                    {"type": "inkoop", "rij": r, "model": actie["model"],
+            # De inkoop staat er nu. De onderdelenvoorraad bijwerken mag die invoer niet meer laten mislukken.
+            extra, af = "", []
+            if actie.get("delen"):
+                try:
+                    geboekt, tekort = self.boek_onderdelen(actie["delen"], actie["serie"], -1)
+                    af = [deel for deel, _ in geboekt]
+                    extra += "".join(f"\n📦 {deel} {actie['serie']} uit voorraad gehaald, nog {n}." for deel, n in geboekt)
+                    if self.onderdelen_rijen() is not None:
+                        extra += "".join(f"\n⚠️ Geen {deel.lower()} voor {actie['serie']} op voorraad, niets afgeboekt."
+                                         for deel in tekort)
+                except Exception as e:
+                    print("Onderdelen bijwerken mislukt:", type(e).__name__, e)
+                    extra += "\n⚠️ De onderdelenvoorraad kon ik niet bijwerken. Pas die zelf aan in de sheet."
+            return (f"✅ Inkoop genoteerd in rij {r}: {actie['model']} voor {eur(actie['prijs'])}." + extra,
+                    {"type": "inkoop", "rij": r, "model": actie["model"], "serie": actie["serie"], "delen_af": af,
                      "vinger": [float(serienummer(d)), actie["model"], actie["soort"], centen(actie["prijs"])]})
         if actie["type"] == "verkoop":
             ws = self.sh.worksheet(BLAD_TEL)
@@ -1172,6 +1274,8 @@ class Sheet:
             return overzicht_tekst(grid) if wat == "overzicht" else maand_tekst(grid, vandaag)
         if wat == "kosten":
             return kosten_tekst(self.kosten_rijen(), vandaag)
+        if wat == "onderdelen":
+            return onderdelen_tekst(self.onderdelen_rijen())
         return laatste_tekst(self.rijen())
 
     def maak_ongedaan(self, laatste):
@@ -1188,7 +1292,15 @@ class Sheet:
             if r is None:
                 return gewijzigd
             self.sh.worksheet(BLAD_TEL).batch_clear([f"A{r}", f"C{r}:H{r}", f"Q{r}"])
-            return f"Inkoop weggehaald: {laatste['model']} (rij {r})."
+            terug = ""
+            if laatste.get("delen_af"):
+                try:
+                    geboekt, _ = self.boek_onderdelen(laatste["delen_af"], laatste.get("serie", ""), +1)
+                    terug = "".join(f"\n📦 {deel} teruggezet in de voorraad, nu {n}." for deel, n in geboekt)
+                except Exception as e:
+                    print("Onderdelen terugzetten mislukt:", type(e).__name__, e)
+                    terug = "\n⚠️ De onderdelen kon ik niet terugzetten. Pas de voorraad zelf aan in de sheet."
+            return f"Inkoop weggehaald: {laatste['model']} (rij {r})." + terug
         if soort == "verkoop":
             prijs = centen(laatste["prijs"])
             past = lambda r: centen(rij_waarde(r, "J")) == prijs and (v is None or vinger_van(r) == v)
@@ -1241,6 +1353,17 @@ class Sheet:
             ws = self.sh.add_worksheet(BLAD_STATUS, rows=10, cols=2)
             ws.update(range_name="A1", values=[["Technisch blad van de bot (onthoudt waar hij gebleven is). Niet wijzigen."]])
             meld.append("Blad Botstatus aangemaakt")
+        if BLAD_ONDERDELEN not in namen:
+            ws = self.sh.add_worksheet(BLAD_ONDERDELEN, rows=500, cols=5)
+            ws.update(range_name="A1:C1", values=[["Onderdeel", "Serie", "Aantal"]])
+            ws.update(range_name="E1:E2", values=[["Totaal stuks"], ["=SUM(C2:C)"]], value_input_option="USER_ENTERED")
+            self.sh.batch_update({"requests": [
+                {"repeatCell": {"range": {"sheetId": ws.id, "startRowIndex": 0, "endRowIndex": 1},
+                                "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+                                "fields": "userEnteredFormat.textFormat.bold"}},
+                {"updateSheetProperties": {"properties": {"sheetId": ws.id, "gridProperties": {"frozenRowCount": 1}},
+                                           "fields": "gridProperties.frozenRowCount"}}]})
+            meld.append("Blad Onderdelen aangemaakt")
         return meld or ["Alles bestond al"]
 
 
@@ -1345,7 +1468,7 @@ def meld_onderbroken(sheet, status):
 
 def verwerk_updates(updates, sheet, status, series, toegestaan):
     """Verwerkt een groep berichten. Geeft het aantal berichten van toegestane chats terug."""
-    rijen = None
+    rijen = delen = None
     aantal = 0
     for u in updates:
         status["offset"] = u["update_id"] + 1
@@ -1363,11 +1486,12 @@ def verwerk_updates(updates, sheet, status, series, toegestaan):
             aantal += 1
             if rijen is None:
                 rijen = sheet.rijen()
+                delen = sheet.onderdelen_rijen()
             conv = status["gesprekken"].get(chat)
             if conv and gesprek_verlopen(conv):
                 conv = None
             ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": toegestaan[chat],
-                   "laatste": status["laatste"].get(chat)}
+                   "laatste": status["laatste"].get(chat), "onderdelen": delen}
             ctx["llm"] = lambda t, ctx=ctx: llm_beperkt(status, t, ctx)
             antw, conv, actie = verwerk(m["text"], conv, ctx)
             if conv:
@@ -1445,10 +1569,10 @@ def draai(blijf=True):
 
 def proef(berichten, gebruik_llm=False):
     sheet = Sheet()
-    series, rijen = sheet.lijsten(), sheet.rijen()
+    series, rijen, delen = sheet.lijsten(), sheet.rijen(), sheet.onderdelen_rijen()
     conv = None
     for tekst in berichten:
-        ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": "Proef"}
+        ctx = {"vandaag": vandaag_nl(), "series": series, "rijen": rijen, "wie": "Proef", "onderdelen": delen}
         if gebruik_llm:
             ctx["llm"] = lambda t, ctx=ctx: llm_lees(t, ctx)
         antw, conv, actie = verwerk(tekst, conv, ctx)

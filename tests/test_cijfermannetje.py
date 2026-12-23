@@ -949,6 +949,125 @@ class Schrijfvolgorde(unittest.TestCase):
         self.assertNotIn("1", self.bewaard()["laatste"])
 
 
+def delen_blad():
+    return [["Onderdeel", "Serie", "Aantal", "", "Totaal stuks"],
+            ["Batterij", "iPhone 13", 3], ["Batterij", "iPhone 14", 0], ["Scherm", "iPhone 13", 1]]
+
+
+def sheet_met_onderdelen():
+    s = nep_sheet()
+    s.bladen[c.BLAD_ONDERDELEN] = NepBlad(delen_blad())
+    return s
+
+
+BATTERIJ = dict(INKOOP, soort="Alleen batterij", gebrek="Batterij", delen=["Batterij"])
+
+
+class Onderdelenvoorraad(unittest.TestCase):
+    """Blad Onderdelen: /onderdelen toont de voorraad en een inkoop met reparatie boekt het onderdeel af."""
+
+    def aantal(self, s, rij):
+        return s.bladen[c.BLAD_ONDERDELEN].r[rij - 1][2]
+
+    def test_welke_onderdelen_bij_welke_gebreken(self):
+        self.assertEqual(c.onderdelen_nodig("Batterij"), ["Batterij"])
+        self.assertEqual(c.onderdelen_nodig("Batterij, scherm"), ["Batterij", "Scherm"])
+        self.assertEqual(c.onderdelen_nodig("Geen gebreken"), [])
+        self.assertEqual(c.onderdelen_nodig("Valschade"), [])
+        _, _, actie = gesprek("gekocht iphone 13 zwart 128gb scherm en batterij 200 onderdelen 50", "ja")
+        self.assertEqual(actie["delen"], ["Batterij", "Scherm"])
+
+    def test_overzicht(self):
+        self.assertEqual(gesprek("/onderdelen")[2], {"type": "info", "wat": "onderdelen"})
+        t = sheet_met_onderdelen().info("onderdelen", VANDAAG)
+        self.assertIn("4 stuks", t)
+        self.assertIn("Batterij (3)", t)
+        self.assertIn("• iPhone 13: 3", t)
+        self.assertIn("• iPhone 14: 0 ⚠️ op", t)
+        self.assertIn("Scherm (1)", t)
+        self.assertIn("nog geen blad", nep_sheet().info("onderdelen", VANDAAG))
+
+    def test_bevestiging_laat_zien_wat_er_uit_de_voorraad_gaat(self):
+        antw, _, _ = gesprek("gekocht iphone 13 zwart 128gb alleen batterij 200 onderdelen 12",
+                             cx=ctx(onderdelen=delen_blad()))
+        self.assertIn("• Uit voorraad: batterij iPhone 13 (3 → 2)", antw[0])
+        antw, _, _ = gesprek("gekocht iphone 14 zwart 128gb alleen batterij 200 onderdelen 12",
+                             cx=ctx(onderdelen=delen_blad()))
+        self.assertIn("⚠️ Geen batterij voor iPhone 14 op voorraad", antw[0])
+        antw, _, _ = gesprek("gekocht iphone 13 zwart 128gb alleen batterij 200 onderdelen 12")   # geen blad
+        self.assertNotIn("voorraad", antw[0])
+
+    def test_inkoop_boekt_af_en_ongedaan_zet_terug(self):
+        s = sheet_met_onderdelen()
+        tekst, laatste = s.schrijf(dict(BATTERIJ))
+        self.assertEqual(self.aantal(s, 2), 2)
+        self.assertIn("Batterij iPhone 13 uit voorraad gehaald, nog 2", tekst)
+        self.assertEqual(laatste["delen_af"], ["Batterij"])
+        self.assertEqual(self.aantal(s, 4), 1)                      # scherm blijft staan
+        terug = s.maak_ongedaan(laatste)
+        self.assertEqual(self.aantal(s, 2), 3)
+        self.assertIn("teruggezet in de voorraad, nu 3", terug)
+
+    def test_meerdere_onderdelen(self):
+        s = sheet_met_onderdelen()
+        s.schrijf(dict(BATTERIJ, soort="Meerdere reparaties", gebrek="Batterij, scherm", delen=["Batterij", "Scherm"]))
+        self.assertEqual((self.aantal(s, 2), self.aantal(s, 4)), (2, 0))
+
+    def test_niet_op_voorraad_gaat_niet_onder_nul(self):
+        s = sheet_met_onderdelen()
+        tekst, laatste = s.schrijf(dict(BATTERIJ, model="iPhone 14", serie="iPhone 14"))
+        self.assertEqual(self.aantal(s, 3), 0)
+        self.assertIn("Geen batterij voor iPhone 14 op voorraad", tekst)
+        self.assertEqual(laatste["delen_af"], [])
+        s.maak_ongedaan(laatste)
+        self.assertEqual(self.aantal(s, 3), 0)                      # niets afgeboekt, dus ook niets terug
+
+    def test_zonder_gebrek_of_zonder_blad_gebeurt_er_niets(self):
+        s = sheet_met_onderdelen()
+        s.schrijf(dict(INKOOP, delen=[]))
+        self.assertEqual(self.aantal(s, 2), 3)
+        tekst, laatste = nep_sheet().schrijf(dict(BATTERIJ))
+        self.assertNotIn("voorraad", tekst)
+        self.assertEqual(laatste["rij"], 8)
+
+    def test_fout_bij_afboeken_laat_de_inkoop_staan(self):
+        s = sheet_met_onderdelen()
+        s.bladen[c.BLAD_ONDERDELEN].r[0] = ["Aantal", "Serie", "Onderdeel"]        # koppen verwisseld
+        tekst, laatste = s.schrijf(dict(BATTERIJ))
+        self.assertIn("✅ Inkoop genoteerd in rij 8", tekst)
+        self.assertIn("kon ik niet bijwerken", tekst)
+        self.assertEqual(self.aantal(s, 2), 3)
+
+    def test_voorraad_invullen(self):
+        s = sheet_met_onderdelen()
+        self.assertEqual(s.zet_onderdeel("Batterij", "iPhone 13", 7), 2)           # bestaande regel bijgewerkt
+        self.assertEqual(self.aantal(s, 2), 7)
+        self.assertEqual(s.zet_onderdeel("Batterij", "iPhone 11", 4), 5)           # nieuwe regel onderaan
+        self.assertEqual(s.bladen[c.BLAD_ONDERDELEN].r[4][:3], ["Batterij", "iPhone 11", 4])
+
+    def test_hele_gesprek_via_telegram(self):
+        orig, verstuurd = (c.stuur, c.time), []
+        c.stuur = lambda chat, tekst: verstuurd.append(tekst)
+        c.time = type("NepTijd", (), {"sleep": staticmethod(lambda s: None)})
+        try:
+            s = sheet_met_onderdelen()
+            status = s.status_laden()
+            stuur = lambda n, t: c.verwerk_updates([{"update_id": n, "message": {"chat": {"id": 1}, "text": t}}],
+                                                   s, status, SERIES, {"1": "Anna"})
+            stuur(1, "gekocht iphone 13 zwart 128gb alleen batterij 200 onderdelen 12")
+            self.assertIn("Uit voorraad: batterij iPhone 13 (3 → 2)", verstuurd[-1])
+            self.assertEqual(self.aantal(s, 2), 3)                  # pas na 'ja'
+            stuur(2, "ja")
+            self.assertEqual(self.aantal(s, 2), 2)
+            stuur(3, "/onderdelen")
+            self.assertIn("• iPhone 13: 2", verstuurd[-1])
+            stuur(4, "/ongedaan")
+            stuur(5, "ja")
+            self.assertEqual(self.aantal(s, 2), 3)
+        finally:
+            c.stuur, c.time = orig
+
+
 class Storingsmelding(unittest.TestCase):
     """Bij een mislukte run krijgt de beheerder een bericht: direct, en daarna hooguit ongeveer één per uur."""
 
